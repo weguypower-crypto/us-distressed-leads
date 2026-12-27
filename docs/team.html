@@ -73,13 +73,30 @@ function renderSignIn(msg){
   el('app').innerHTML = `
     <div class="card">
       <h2>Sign in</h2>
-      <div class="muted">No password. We email you a 6-digit code.</div>
+      <div class="muted">Got a phone number from us? Sign in with your number and the password we sent on WhatsApp.</div>
       <div style="height:10px"></div>
+      <input id="phone" type="tel" inputmode="tel" placeholder="WhatsApp number" autocomplete="tel">
+      <input id="pw" type="password" placeholder="Password" autocomplete="current-password">
+      <div class="row"><button class="primary" id="phoneGo">Sign in</button></div>
+      <div class="muted" style="margin-top:14px">Have an email with us? No password needed, we email a 6-digit code.</div>
+      <div style="height:8px"></div>
       <input id="email" type="email" inputmode="email" placeholder="you@example.com" autocomplete="email">
-      <div class="row"><button class="primary" id="send">Email me a code</button></div>
+      <div class="row"><button id="send">Email me a code</button></div>
       ${msg ? `<div class="err">${esc(msg)}</div>` : ''}
     </div>`;
   el('send').onclick = sendCode;
+  el('phoneGo').onclick = phoneSignIn;
+}
+
+async function phoneSignIn(){
+  const digits = String(el('phone').value || '').replace(/[^0-9]/g, '');
+  const pw = String(el('pw').value || '');
+  if (digits.length < 10) return renderSignIn('Enter the 10-digit WhatsApp number you gave us.');
+  if (!pw) return renderSignIn('Enter the password we sent you.');
+  try{
+    await account.createEmailPasswordSession(digits.slice(-10) + '@staff.puram.app', pw);
+    await boot();
+  }catch(e){ renderSignIn('That number and password did not match. Ask him to send a new password.'); }
 }
 
 async function sendCode(){
@@ -487,9 +504,32 @@ function renderStaffList(staff){
   const team = (staff || []).filter(p => p.role === 'staff');
   if (!team.length){ box.innerHTML = '<div class="muted">No staff yet.</div>'; return; }
   box.innerHTML = team.map(p => `<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid rgba(255,255,255,.07);padding:9px 0">
-      <div><b>${esc(p.name || p.email)}</b><div class="muted">${esc(p.email || '')} \u00b7 ${esc(p.staffRole || 'staff')} \u00b7 ${esc(p.referralCode || '')}</div></div>
-      <button class="ghost" data-remove="${esc(p.$id)}">Remove</button>
+      <div><b>${esc(p.name || p.email)}</b><div class="muted">${esc(p.email || '')} \u00b7 ${esc(p.staffRole || 'staff')} \u00b7 ${esc(p.referralCode || '')}</div>
+      ${p.email && String(p.email).endsWith('@staff.puram.app') ? `<div class="muted">phone ${esc(fmtPhone(String(p.email).split('@')[0]))}</div>` : ''}</div>
+      <div class="row" style="margin:0">
+        <button class="ghost" data-invite="${esc(p.$id)}">New password + WhatsApp</button>
+        <button class="ghost" data-remove="${esc(p.$id)}">Remove</button>
+      </div>
     </div>`).join('');
+  box.querySelectorAll('[data-invite]').forEach(b => {
+    b.onclick = async () => {
+      if (b.dataset.armed !== '1'){
+        b.dataset.armed = '1'; b.textContent = 'Confirm new password';
+        setTimeout(() => { if (b.dataset.armed === '1'){ b.dataset.armed = ''; b.textContent = 'New password + WhatsApp'; } }, 5000);
+        return;
+      }
+      b.disabled = true; b.textContent = 'Setting\u2026';
+      try{
+        const jwt = (await account.createJWT()).jwt;
+        const r = await fetch('/api/staff', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({resetFor: b.dataset.invite, jwt})});
+        const j = await r.json();
+        if (j.ok) showInvite(j.name || 'there', j.phone, j.tempPassword, '');
+        else alert(j.error || 'Could not set a new password');
+      }catch(e){ alert('Could not set a new password: ' + e.message); }
+      b.disabled = false; b.textContent = 'New password + WhatsApp';
+      b.dataset.armed = '';
+    };
+  });
   box.querySelectorAll('[data-remove]').forEach(b => {
     b.onclick = async () => {
       if (b.dataset.armed !== '1'){
@@ -693,6 +733,42 @@ async function renderCandidates(){
   box.querySelectorAll('[data-reject]').forEach(b => { b.onclick = () => decideCandidate(b.dataset.reject, 'rejected', b); });
 }
 
+function waNumber(digits){
+  const d = String(digits || '').replace(/[^0-9]/g, '');
+  return d.length === 10 ? '91' + d : d;
+}
+
+function inviteText(name, phone, password){
+  const first = String(name || '').split(' ')[0];
+  return 'Hi ' + first + ', this is Abhijith from Puram. You are selected for our lead calling and sales team - work from home, commission only, no fee at any stage.\n\n'
+    + 'Sign in here: https://puram.pages.dev/team\n'
+    + 'Use your phone number ' + phone + ' and this password: ' + password + '\n'
+    + 'Change the password once you are in. Your leads and the call script are inside.';
+}
+
+function inviteUrl(name, phone, password){
+  return 'https://wa.me/' + waNumber(phone) + '?text=' + encodeURIComponent(inviteText(name, phone, password));
+}
+
+function showInvite(name, phone, password, email){
+  const box = document.createElement('div');
+  box.className = 'card';
+  box.style.marginTop = '10px';
+  box.innerHTML = `<h2 style="font-size:15px">Send ${esc(name)} their sign-in on WhatsApp</h2>
+    <div class="muted">Account: ${esc(email || '')}${phone ? ' · phone ' + esc(phone) : ''}</div>
+    <div class="muted" style="margin-top:6px">Temporary password: <b>${esc(password || '')}</b></div>
+    <div class="row" style="margin-top:8px">
+      <a href="${esc(inviteUrl(name, phone, password))}" target="_blank" rel="noopener" style="text-decoration:none"><button class="primary">Open WhatsApp with the message</button></a>
+      <button class="ghost" id="copyInvite">Copy the message</button>
+      <button class="ghost" id="closeInvite">Done</button>
+    </div>`;
+  const host = el('candList') || el('app');
+  host.parentNode.insertBefore(box, host);
+  box.querySelector('#copyInvite').onclick = () => { navigator.clipboard.writeText(inviteText(name, phone, password)); };
+  box.querySelector('#closeInvite').onclick = () => box.remove();
+  box.scrollIntoView({block:'center'});
+}
+
 function staffRoleFor(jobId){
   if (['sales-consultant','app-promoter','vc-fundraising','attendance-executive'].includes(jobId)) return 'caller';
   if (['listing-expert','social-media'].includes(jobId)) return 'listing';
@@ -711,11 +787,11 @@ async function hireCandidate(id, btn){
   try{
     const jwt = (await account.createJWT()).jwt;
     const r = await fetch('/api/staff', {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({name: c.name, email, staffRole: staffRoleFor(c.jobId), jwt})});
+      body: JSON.stringify({name: c.name, email, phone: String(c.phone || '').replace(/[^0-9]/g, ''), staffRole: staffRoleFor(c.jobId), jwt})});
     const j = await r.json();
     if (!j.ok){ alert(j.error || 'Could not hire'); btn.disabled = false; btn.textContent = 'Hire'; return; }
     await decideCandidate(id, 'hired', null, 'hired as ' + staffRoleFor(c.jobId) + ' · ' + (j.email || email));
-    alert('Hired ' + c.name + '. Their sign-in is ' + c.email + ' with an email code, and they are in the staff list.');
+    showInvite(c.name, j.phone || String(c.phone || '').replace(/[^0-9]/g, ''), j.tempPassword, j.email);
     renderOwner();
   }catch(e){ alert('Could not hire: ' + e.message); btn.disabled = false; btn.textContent = 'Hire'; }
 }

@@ -1,11 +1,12 @@
 US distressed property leads - 27 Dec 2026
 
-Aake 400 property kandu. HOT 26, WARM 354.
+Aake 400 property kandu. HOT 27, WARM 353.
 
 Baton Rouge adjudicated: work aayi (300 rows)
 New Orleans sheriff sale: work aayi (300 rows)
 Norfolk delinquent tax: work aayi (1260 rows)
 Chicago violations: work aayi (300 rows)
+Facebook Marketplace (Apify): SKIPPED: no APIFY_TOKEN secret (0 rows)
 
 Ithil ninnu first 3 HOT:
 - 3720 LONE OAK DR, Baton Rouge LA - adjudicated

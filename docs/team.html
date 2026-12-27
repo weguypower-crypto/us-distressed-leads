@@ -443,6 +443,9 @@ async function loadAssignable(staff){
     </div>`;
   }).join('');
 
+  box.querySelectorAll('[data-copydraft]').forEach(b => {
+    b.onclick = () => { navigator.clipboard.writeText(b.dataset.text || ''); b.textContent = 'Copied'; };
+  });
   box.querySelectorAll('[data-assign]').forEach(btn => {
     btn.onclick = async () => {
       const id = btn.dataset.assign;
@@ -585,6 +588,18 @@ function telHref(raw){ return 'tel:' + String(raw || '').replace(/[^+0-9]/g, '')
 function leadPhone(d){
   try{ const a = JSON.parse(d.phonesJson || '[]'); return a.length ? a[0].number : ''; }catch(e){ return ''; }
 }
+
+// Indian numbers only: mobile is 10 digits starting 6-9, landline is STD code plus number (10 digits).
+function phoneKind(raw){
+  let d = String(raw || '').replace(/[^0-9]/g, '');
+  if (!d) return 'none';
+  if (d.startsWith('0091')) d = d.slice(4);
+  else if (d.startsWith('91') && d.length >= 12) d = d.slice(2);
+  if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  if (d.length === 10 && /[6-9]/.test(d[0])) return 'mobile';
+  if (d.length === 10 && /[1-5]/.test(d[0])) return 'landline';
+  return 'invalid';
+}
 function mapUrl(d){
   return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent((d.address || '') + ', ' + (d.city || '') + ', ' + (d.state || ''));
 }
@@ -601,12 +616,12 @@ function leadCard(d){
         <b style="font-size:15.5px">${esc(d.address)}</b>
         <div class="muted">${esc(d.city)}, ${esc(d.state)} &middot; ${esc(d.signal)} &middot; ${esc(d.source === 'osm_business' ? 'business list' : 'public record')}</div>
         ${d.owner ? `<div class="muted">Owner: ${esc(d.owner)}</div>` : ''}
-        <div class="muted">${ph ? `Phone: <a href="${telHref(ph)}" style="color:var(--yellow);text-decoration:none">${esc(fmtPhone(ph))}</a>` : 'Phone: no number on file'}</div>
+        <div class="muted">${ph ? `Phone: <a href="${telHref(ph)}" style="color:var(--yellow);text-decoration:none">${esc(fmtPhone(ph))}</a>${phoneKind(ph) === 'invalid' ? ' <span class="pill grey" style="font-size:10.5px">number looks invalid - check before calling</span>' : ''}` : 'Phone: no number on file'}</div>
       </div>
       <span class="pill ${(d.status || 'new') === 'converted' ? '' : 'grey'}">${(d.status || 'new') === 'converted' ? 'SOLD ' + money(d.convertedValue) : esc((d.status || 'new').replace('_',' '))}</span>
     </div>
     <div class="row" style="margin-top:9px">
-      ${ph ? `<a href="tel:${esc(String(ph).replace(/[^+0-9]/g, ''))}" style="text-decoration:none"><button class="primary" style="padding:10px 13px">Call ${esc(ph)}</button></a>` : ''}
+      ${ph && phoneKind(ph) !== 'invalid' ? `<a href="tel:${esc(String(ph).replace(/[^+0-9]/g, ''))}" style="text-decoration:none"><button class="primary" style="padding:10px 13px">Call ${esc(ph)}</button></a>` : (ph ? `<span class="muted" style="font-size:12px">no dial button - number needs checking</span>` : '')}
       <a href="${mapUrl(d)}" target="_blank" rel="noopener" style="text-decoration:none"><button style="padding:9px 12px">Map</button></a>
       <button data-call="${esc(d.$id)}" style="padding:9px 12px">Log call</button>
     </div>
@@ -621,6 +636,7 @@ function leadCard(d){
       <input data-amt="${esc(d.$id)}" inputmode="numeric" placeholder="Sold for \u20b9" value="${d.convertedValue ? d.convertedValue : ''}" style="flex:1;margin:0;padding:9px;font-size:13.5px">
       <button class="primary" data-sold="${esc(d.$id)}" style="padding:9px 12px">Mark sold</button>
     </div>
+    ${followUpBlock(d)}
     ${d.note ? `<div class="muted" style="margin-top:8px;white-space:pre-wrap">${esc(d.note)}</div>` : ''}
   </div>`;
 }
@@ -818,9 +834,79 @@ function renderStaff(){
       </div>
       <div class="muted" style="margin-top:8px">Your leads only. Next sale worth <b style="color:var(--yellow)">${(parseSlabs()[0] || {}).pct || 0}%</b> at the base slab.</div>
     </div>
+    ${salesKit()}
     <div id="myList"><div class="card"><div class="muted">Loading your leads\u2026</div></div></div>`;
   el('out').onclick = signOut;
   loadMyLeads();
+}
+
+function salesKit(){
+  return `<details class="card" style="padding:13px">
+    <summary style="cursor:pointer;font-weight:600">Sales kit - what we sell, the call script, answers to objections</summary>
+    <div style="margin-top:10px">
+      <b>What we sell</b>
+      <div class="muted">Website for a business - <b style="color:var(--yellow)">\u20b910,000</b></div>
+      <div class="muted">Ad pack (social ads + setup) - <b style="color:var(--yellow)">\u20b93,000</b></div>
+      <div class="muted">App or software build - quoted per job, ask Abhijith before you promise a price</div>
+      <div class="muted">Plants catalogue - share the catalogue, price as listed there</div>
+      <div class="muted" style="margin-top:6px">Commission only. No salary, no fee at any stage.</div>
+
+      <b style="display:block;margin-top:12px">Call script (read it out, do not sound like a script)</b>
+      <div class="muted">1. Good morning, am I speaking with the owner of [business name]?</div>
+      <div class="muted">2. I am [your name] from Puram. We build websites for businesses in [town].</div>
+      <div class="muted">3. Do you already have a website, or do customers find you only on Google Maps?</div>
+      <div class="muted">4. We make a simple site with your services, photos, phone and location - \u20b910,000, ready in about a week.</div>
+      <div class="muted">5. We also run an ad pack for \u20b93,000 if you want more calls from your area.</div>
+      <div class="muted">6. Can I send you the details on WhatsApp so you can see samples?</div>
+      <div class="muted">7. If yes: what is the best time to call you back?</div>
+      <div class="muted">8. Thank them and end. Log the call on their card before you dial the next one.</div>
+
+      <b style="display:block;margin-top:12px">Answers to the usual objections</b>
+      <div class="muted">"No website needed" - Most of your customers search on the phone before they visit. A site makes them call you instead of the shop next door.</div>
+      <div class="muted">"Too expensive" - It is one payment of \u20b910,000, no monthly fee from us. One new customer a month covers it.</div>
+      <div class="muted">"I already have one" - Is it showing your phone number and location correctly on a phone? I can check it free and tell you.</div>
+      <div class="muted">"Send me details" - I will send now on this WhatsApp. If you do not reply, I will call once after two days.</div>
+      <div class="muted">"Who are you?" - Puram, a small team in Kerala. You can see our work on the site I send you.</div>
+
+      <b style="display:block;margin-top:12px">How the customer pays</b>
+      <div class="muted">Money goes to Abhijith directly, never to you. UPI: <b>8848564359-xe34@ibl</b> (confirm with him before you share it).</div>
+      <div class="muted">When a sale closes, mark it sold with the amount on the lead card. Your commission is calculated from that.</div>
+    </div>
+  </details>`;
+}
+
+// Follow-up drafts: day 1, day 3, day 7 after a lead is marked contacted or interested.
+function followUpBlock(d){
+  const st = d.status || 'new';
+  if (st !== 'contacted' && st !== 'interested') return '';
+  const started = Number(d.updatedAt || 0);
+  if (!started) return '';
+  const days = Math.floor((Date.now() - started) / 86400000);
+  const first = String((profile && profile.name) || '').split(' ')[0] || 'your Puram contact';
+  const who = d.owner || d.address || 'there';
+  const drafts = [
+    {day:1, text:'Hi, this is ' + first + ' from Puram. I called about a website for ' + who + '. We build a simple site with your services, photos, phone and location for \u20b910,000, and an ad pack for \u20b93,000. Shall I send samples?'},
+    {day:3, text:'Hi, ' + first + ' from Puram again. Just checking if you saw the website details for ' + who + '. I can show two samples from businesses near you - want me to send them?'},
+    {day:7, text:'Hi, ' + first + ' from Puram, last message from me. If a website for ' + who + ' is useful later, call me any time. \u20b910,000 for the site, \u20b93,000 for the ad pack.'}
+  ];
+  if (days > 7){
+    return '<div class="muted" style="margin-top:8px">Follow-up sequence finished (' + days + ' days). Leave it unless they reply.</div>';
+  }
+  const due = drafts.filter(x => days >= x.day);
+  if (!due.length){
+    const next = drafts[0];
+    return '<div class="muted" style="margin-top:8px">Follow-up 1 due in ' + (next.day - days) + ' day(s).</div>';
+  }
+  const cur = due[due.length - 1];
+  const wa = 'https://wa.me/' + waNumber(leadPhone(d)) + '?text=' + encodeURIComponent(cur.text);
+  return `<div style="margin-top:8px;border-top:1px dashed rgba(255,255,255,.12);padding-top:8px">
+    <div class="muted"><b>Follow-up ${cur.day === 1 ? 1 : cur.day === 3 ? 2 : 3} of 3</b> - due now (day ${cur.day})</div>
+    <div class="muted" style="white-space:pre-wrap">${esc(cur.text)}</div>
+    <div class="row" style="margin-top:6px">
+      <a href="${esc(wa)}" target="_blank" rel="noopener" style="text-decoration:none"><button style="padding:8px 11px">Send on WhatsApp</button></a>
+      <button class="ghost" data-copydraft="1" data-text="${esc(cur.text)}">Copy</button>
+    </div>
+  </div>`;
 }
 
 async function loadMyLeads(){

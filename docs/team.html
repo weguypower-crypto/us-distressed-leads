@@ -117,6 +117,15 @@ async function boot(){
 
   me = session;
   try{ profile = await (db.getRow || db.getDocument).call(db, DB, 'profiles', me.$id); }catch(e){ profile = null; }
+  if (!profile){
+    try{
+      const pRow = {userId: me.$id, name: me.name || me.email, email: me.email, role: 'pending', staffRole: '', active: true,
+        referralCode: 'PURAM-' + String(me.$id).slice(-5).toUpperCase(), referredBy: '', referralSince: 0, teamLeadOf: [], createdAt: Date.now()};
+      const pPerms = [sdk.Permission.read(sdk.Role.user(me.$id)), sdk.Permission.read(sdk.Role.user('owner')),
+        sdk.Permission.update(sdk.Role.user('owner')), sdk.Permission.delete(sdk.Role.user('owner'))];
+      profile = await (db._create || db.createRow).call(db, DB, 'profiles', me.$id, pRow, pPerms);
+    }catch(e){ profile = null; }
+  }
   try{ settings = await (db.getRow || db.getDocument).call(db, DB, 'settings', 'app'); }catch(e){ settings = null; }
 
   if (!profile || (profile.role !== 'owner' && profile.role !== 'staff')) return renderPending();
@@ -144,33 +153,97 @@ function slabTable(){
   </table>`;
 }
 
+function parseSlabs(){
+  try{ return JSON.parse((settings && settings.slabsJson) || '[]'); }catch(e){ return []; }
+}
+function slabFor(total){
+  const s = parseSlabs(); let pct = 0;
+  s.forEach(x => { const max = (x.max === null || x.max === undefined) ? Infinity : x.max; if (total >= x.min && total <= max) pct = x.pct; });
+  return pct;
+}
+function money(n){ return '\u20b9' + Number(n || 0).toLocaleString('en-IN'); }
+function ownerPerms(){
+  const o = me.$id;
+  return [sdk.Permission.read(sdk.Role.user(o)), sdk.Permission.update(sdk.Role.user(o)), sdk.Permission.delete(sdk.Role.user(o))];
+}
+function leadPerms(assignee){
+  const list = ownerPerms();
+  if (assignee && assignee !== me.$id){
+    list.push(sdk.Permission.read(sdk.Role.user(assignee)));
+    list.push(sdk.Permission.update(sdk.Role.user(assignee)));
+  }
+  return list;
+}
+
 async function renderOwner(){
-  let staff = [];
+  let staff = [], leads = [];
   try{
     const res = await (db._list || db.listDocuments).call(db, DB, 'profiles', [sdk.Query.limit(50)]);
     staff = res.documents || [];
   }catch(e){ staff = []; }
-  const rows = staff.map(p => `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${esc(p.role || '')}</td><td>${esc(p.staffRole || '')}</td><td>${p.active ? 'active' : 'paused'}</td></tr>`).join('')
-    || '<tr><td colspan="4" class="muted">No profiles yet.</td></tr>';
+  try{
+    const lr = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(200)]);
+    leads = lr.documents || lr.rows || [];
+  }catch(e){ leads = []; }
+
+  const stat = {};
+  staff.forEach(p => stat[p.$id] = {assigned:0, sold:0, value:0});
+  let totalAssigned = 0, totalSold = 0, totalValue = 0;
+  leads.forEach(d => {
+    if (!d.assigneeId || !stat[d.assigneeId]) return;
+    stat[d.assigneeId].assigned++; totalAssigned++;
+    if (d.status === 'converted'){
+      const v = Number(d.convertedValue || 0);
+      stat[d.assigneeId].sold++; stat[d.assigneeId].value += v; totalSold++; totalValue += v;
+    }
+  });
+
+  const rows = staff.map(p => {
+    const s = stat[p.$id] || {assigned:0,sold:0,value:0};
+    return `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${esc(p.role || '')}</td><td>${esc(p.staffRole || '')}</td><td>${p.active ? 'active' : 'paused'}</td><td>${s.assigned}</td><td>${s.sold ? money(s.value) : '\u2014'}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">No profiles yet.</td></tr>';
+
+  let totalCommission = 0;
+  const queueRows = staff.filter(p => p.role === 'staff' || p.role === 'owner').map(p => {
+    const s = stat[p.$id] || {sold:0,value:0};
+    const pct = slabFor(s.sold); // slabs are tiers of sales COUNT in the month (1-3 / 4-9 / 10-19 / 20+)
+    const commission = s.value * pct / 100;
+    totalCommission += commission;
+    return `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${s.sold}</td><td>${money(s.value)}</td><td>${pct}%</td><td><b>${money(commission)}</b></td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">No staff yet.</td></tr>';
+
   el('app').innerHTML = `
     <div class="card">
-      <h2>Owner · ${esc(me.email)}</h2>
+      <h2>Owner \u00b7 ${esc(me.email)}</h2>
       <div class="row"><span class="pill">owner</span><span class="pill grey">${esc(settings && settings.currency || 'INR')}</span></div>
       <div style="height:12px"></div>
       <div class="row"><button class="ghost" id="out">Sign out</button></div>
     </div>
     <div class="card">
       <h2>Team</h2>
-      <table><tr><th>Name</th><th>Role</th><th>Staff type</th><th>State</th></tr>${rows}</table>
-      <div class="muted" style="margin-top:10px">Adding staff, assigning leads and the payout queue land once the leads are synced into the database.</div>
+      <table><tr><th>Name</th><th>Role</th><th>Type</th><th>State</th><th>Leads</th><th>Sold</th></tr>${rows}</table>
+      <div class="muted" style="margin-top:10px">${totalAssigned} leads assigned \u00b7 ${totalSold} marked sold \u00b7 ${money(totalValue)} recorded.</div>
+    </div>
+    <div class="card">
+      <h2>Payout queue</h2>
+      <table><tr><th>Staff</th><th>Sold</th><th>Sales</th><th>Slab</th><th>Owed</th></tr>${queueRows}</table>
+      <div class="muted" style="margin-top:10px">Owed this month: <b style="color:var(--yellow)">${money(totalCommission)}</b>. Slab is the tier their number of sales this month falls in, from the table below.</div>
+      <div class="muted" style="margin-top:6px">The app never moves money and has no payout button. You pay over UPI yourself; this is only the running total.</div>
     </div>
     <div class="card">
       <h2>Leads in the database</h2>
-      <div class="muted" id="leadCount">checking…</div>
+      <div class="muted" id="leadCount">${leads.length} lead rows in the database</div>
       <div style="height:10px"></div>
       <div class="row"><button class="primary" id="sync">Sync HOT leads now</button></div>
       <div class="muted" style="margin-top:10px">Pulls the pipeline's latest HOT rows from the repo CSV into the database so they can be assigned. Runs inside your signed-in session - no key stored in the page.</div>
       <div id="syncMsg"></div>
+    </div>
+    <div class="card">
+      <h2>Assign leads</h2>
+      <div class="muted" id="assignHint">Loading leads\u2026</div>
+      <div class="row" style="margin-top:8px"><button class="ghost" id="harden">Lock lead permissions</button></div>
+      <div class="muted" style="margin-top:6px">Each lead becomes readable only by you and the staff member it is assigned to.</div>
+      <div id="leadList" style="margin-top:10px"></div>
     </div>
     <div class="card">
       <h2>Commission slabs</h2>
@@ -179,15 +252,13 @@ async function renderOwner(){
     </div>
     <div class="card">
       <h2>Payments</h2>
-      <div class="muted">UPI on file: ${settings && settings.upiId ? esc(settings.upiId) : '—'}
+      <div class="muted">UPI on file: ${settings && settings.upiId ? esc(settings.upiId) : '\u2014'}
         ${settings && settings.upiConfirmed ? '<span class="pill">confirmed</span>' : '<span class="pill grey">needs his confirmation</span>'}</div>
     </div>`;
   el('out').onclick = signOut;
-  const cnt = el('leadCount');
-  (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(1)])
-    .then(r => { cnt.textContent = (r.total ?? 0) + ' lead rows in the database'; })
-    .catch(e => { cnt.textContent = 'Could not read the leads table: ' + e.message; });
   el('sync').onclick = syncLeads;
+  el('harden').onclick = hardenPerms;
+  loadAssignable(staff);
 }
 
 async function syncLeads(){
@@ -207,22 +278,21 @@ async function syncLeads(){
   let ok = 0, failed = 0, firstErr = '';
   for (const r of hot){
     const key = rowId(r.address + '|' + r.signal);
-    const data = {
+    const src = {
       leadKey: r.address + '|' + r.signal,
       address: r.address || '', city: r.city || '', state: r.state || '', zip: r.zip || '',
       owner: r.owner || '', ownerMailing: r.owner_mailing || '',
       signal: r.signal || '', source: r.source || '', sourceUrl: r.source_url || '',
       why: r.why || '', score: Number(r.score) || 0, verdict: r.verdict || '',
-      amount: Number(r.amount) || 0, recordDate: r.date || '',
-      assigneeId: '', status: 'new', note: '', phonesJson: '[]',
-      convertedValue: 0, updatedAt: Date.now()
+      amount: Number(r.amount) || 0, recordDate: r.date || ''
     };
+    const data = Object.assign({}, src, {assigneeId: '', status: 'new', note: '', phonesJson: '[]', convertedValue: 0, updatedAt: Date.now()});
     try{
-      if (db._upsert) await db._upsert(DB, 'leads', key, data);
-      else await db._create(DB, 'leads', key, data);
+      await (db._create || db.createRow).call(db, DB, 'leads', key, data, ownerPerms());
       ok++;
     }catch(e){
-      try{ await db._update(DB, 'leads', key, data); ok++; }
+      // already there: refresh only the source fields, never wipe assignment or a sale
+      try{ await (db._update || db.updateRow).call(db, DB, 'leads', key, Object.assign({}, src, {updatedAt: Date.now()})); ok++; }
       catch(e2){ failed++; if (!firstErr) firstErr = (e && e.message) + ' / ' + (e2 && e2.message); }
     }
     msg.textContent = `Syncing… ${ok + failed}/${hot.length}`;
@@ -255,6 +325,113 @@ function parseCsv(text){
   return out.filter(r => r.length > 3).map(r => { const o = {}; head.forEach((h,i) => o[h] = (r[i] || '').trim()); return o; });
 }
 
+async function hardenPerms(){
+  const btn = el('harden'), hint = el('assignHint');
+  btn.disabled = true; btn.textContent = 'Locking\u2026';
+  let ok = 0, bad = 0, firstErr = '';
+  try{
+    const res = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(200)]);
+    const rows = res.documents || res.rows || [];
+    for (const d of rows){
+      try{
+        await (db._update || db.updateRow).call(db, DB, 'leads', d.$id, {updatedAt: Date.now()}, leadPerms(d.assigneeId));
+        ok++;
+      }catch(e){ bad++; if (!firstErr) firstErr = e.message; }
+      btn.textContent = 'Locking\u2026 ' + (ok + bad) + '/' + rows.length;
+    }
+    hint.textContent = ok + ' leads locked to owner + assignee' + (bad ? ' \u00b7 ' + bad + ' failed: ' + firstErr : '') + '.';
+    btn.textContent = 'Locked \u2713';
+  }catch(e){ hint.textContent = 'Could not read leads: ' + e.message; btn.disabled = false; btn.textContent = 'Lock lead permissions'; }
+}
+
+async function loadAssignable(staff){
+  const hint = el('assignHint'), box = el('leadList');
+  let docs = [];
+  try{
+    const res = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(50), sdk.Query.orderDesc('score')]);
+    docs = res.documents || res.rows || [];
+  }catch(e){ hint.textContent = 'Could not read leads: ' + e.message; return; }
+  if (!docs.length){ hint.textContent = 'No leads in the database yet - run the sync first.'; return; }
+
+  const people = (staff || []).filter(p => p.role === 'staff' || p.role === 'owner');
+  const opts = people.map(p => `<option value="${esc(p.$id)}">${esc(p.name || p.email || p.$id)}</option>`).join('');
+
+  hint.textContent = `${docs.length} leads shown, highest score first.`;
+  box.innerHTML = docs.map(d => {
+    const who = (staff || []).find(p => p.$id === d.assigneeId);
+    const sold = d.status === 'converted';
+    return `<div style="border-top:1px solid rgba(255,255,255,.07);padding:10px 0">
+      <div style="display:flex;justify-content:space-between;gap:8px">
+        <div><b>${esc(d.address)}</b><div class="muted">${esc(d.city)}, ${esc(d.state)} \u00b7 ${esc(d.signal)} \u00b7 ${esc(d.score)}</div></div>
+        <span class="pill ${d.assigneeId ? '' : 'grey'}">${sold ? 'SOLD ' + money(d.convertedValue) : (d.assigneeId ? esc(who ? (who.name || who.email) : d.assigneeId) : 'unassigned')}</span>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <select data-lead="${esc(d.$id)}" style="flex:1;padding:9px;border-radius:10px;background:var(--bg2);color:var(--text);border:1px solid var(--line)">${opts}</select>
+        <button data-assign="${esc(d.$id)}">Assign</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input data-val="${esc(d.$id)}" inputmode="numeric" placeholder="Sold for \u20b9 (owner only)" value="${d.convertedValue ? d.convertedValue : ''}" style="flex:1;margin:0;padding:9px;font-size:13.5px">
+        <button class="primary" data-sold="${esc(d.$id)}">Mark sold</button>
+        ${sold ? `<button class="ghost" data-undo="${esc(d.$id)}">Undo sale</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  box.querySelectorAll('[data-assign]').forEach(btn => {
+    btn.onclick = async () => {
+      const id = btn.dataset.assign;
+      const sel = box.querySelector(`select[data-lead="${id}"]`);
+      const who = sel.value;
+      btn.disabled = true; btn.textContent = 'Assigning\u2026';
+      try{
+        const patch = {assigneeId: who, status: 'assigned', updatedAt: Date.now()};
+        let granted = false;
+        try{
+          const jwtRes = await account.createJWT();
+          const r = await fetch('/api/assign', {method:'POST', headers:{'content-type':'application/json'},
+            body: JSON.stringify({leadId: id, assigneeId: who, jwt: jwtRes.jwt})});
+          const j = await r.json();
+          granted = !!j.ok;
+          if (!granted) hint.textContent = 'Assign failed: ' + (j.error || r.status);
+        }catch(serverErr){
+          await (db._update || db.updateRow).call(db, DB, 'leads', id, patch);
+          hint.textContent = 'Assigned, but the server could not set the row permissions: ' + serverErr.message;
+        }
+        btn.textContent = 'Assigned \u2713';
+        if (granted) hint.textContent = 'Assigned to ' + (sel.options[sel.selectedIndex].text) + ', and that lead is now theirs to read. Reload to see counts.';
+        hint.textContent = 'Assigned to ' + (sel.options[sel.selectedIndex].text) + '. Reload to see counts.';
+      }catch(e){ btn.disabled = false; btn.textContent = 'Assign'; hint.textContent = 'Failed: ' + e.message; }
+    };
+  });
+
+  box.querySelectorAll('[data-undo]').forEach(btn => {
+    btn.onclick = async () => {
+      const id = btn.dataset.undo;
+      btn.disabled = true; btn.textContent = 'Undoing\u2026';
+      try{
+        await (db._update || db.updateRow).call(db, DB, 'leads', id, {status: 'assigned', convertedValue: 0, updatedAt: Date.now()});
+        hint.textContent = 'Sale undone. Reload to see the payout queue move back.';
+        btn.textContent = 'Undone \u2713';
+      }catch(e){ btn.disabled = false; btn.textContent = 'Undo sale'; hint.textContent = 'Failed: ' + e.message; }
+    };
+  });
+
+  box.querySelectorAll('[data-sold]').forEach(btn => {
+    btn.onclick = async () => {
+      const id = btn.dataset.sold;
+      const inp = box.querySelector(`input[data-val="${id}"]`);
+      const v = Number(String(inp.value || '').replace(/[^0-9.]/g, ''));
+      if (!(v > 0)){ hint.textContent = 'Type the amount received before marking it sold.'; return; }
+      btn.disabled = true; btn.textContent = 'Saving\u2026';
+      try{
+        await (db._update || db.updateRow).call(db, DB, 'leads', id, {status: 'converted', convertedValue: v, updatedAt: Date.now()});
+        btn.textContent = 'Sold \u2713';
+        hint.textContent = 'Marked sold for ' + money(v) + '. Reload to see the payout queue move.';
+      }catch(e){ btn.disabled = false; btn.textContent = 'Mark sold'; hint.textContent = 'Failed: ' + e.message; }
+    };
+  });
+}
+
 function renderStaff(){
   el('app').innerHTML = `
     <div class="card">
@@ -271,9 +448,20 @@ function renderStaff(){
     </div>
     <div class="card">
       <h2>Assigned leads</h2>
-      <div class="muted">None assigned yet. Your leads will appear here, and only yours.</div>
+      <div id="myLeads" class="muted">Loading\u2026</div>
     </div>`;
   el('out').onclick = signOut;
+  const box = el('myLeads');
+  (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(50), sdk.Query.orderDesc('score')])
+    .then(r => {
+      const rows = r.documents || r.rows || [];
+      if (!rows.length){ box.textContent = 'Nothing assigned to you yet.'; return; }
+      box.innerHTML = rows.map(d => `<div style="border-top:1px solid rgba(255,255,255,.07);padding:9px 0">
+        <b>${esc(d.address)}</b>
+        <div class="muted">${esc(d.city)}, ${esc(d.state)} \u00b7 ${esc(d.signal)} \u00b7 ${esc(d.score)}</div>
+      </div>`).join('');
+    })
+    .catch(e => { box.textContent = 'Could not read your leads: ' + e.message; });
 }
 
 async function signOut(){

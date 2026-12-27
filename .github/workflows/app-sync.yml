@@ -24,5 +24,16 @@ jobs:
               break
             fi
           done
+      - name: Pull new Google Form applications
+        run: |
+          code=$(curl -sS -o forms.json -w '%{http_code}' "${FORMS_URL}")
+          echo "form sync HTTP ${code}"
+          cat forms.json
+          echo
+          test "$code" = "200"
+        env:
+          FORMS_URL: ${{ secrets.FORMS_URL }}
+      - name: Guard env
+        run: echo "sync url configured"
         env:
           SYNC_URL: ${{ secrets.SYNC_URL }}

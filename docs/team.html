@@ -273,6 +273,17 @@ async function renderOwner(){
       <div class="muted" style="margin-top:10px">${totalAssigned} leads assigned \u00b7 ${totalSold} marked sold \u00b7 ${money(totalValue)} recorded.</div>
     </div>
     <div class="card">
+      <h2>Staff today</h2>
+      <div class="muted">Target ${TARGET_DIALS} dials each, ${CALL_WINDOW}. Warning after 2 silent days, replace after 3.</div>
+      <div id="staffToday" style="margin-top:10px"><div class="muted">Loading\u2026</div></div>
+    </div>
+    <div class="card">
+      <h2>Import call lists</h2>
+      <div class="muted">Paste the JSON built from the Staff messages and Assignment tabs. Rows are matched by person + name + phone, so importing again updates them instead of duplicating.</div>
+      <textarea id="importJson" rows="3" placeholder='[{"userId":"...","userName":"...","source":"business","name":"...","phone":"...","message":"..."}]'></textarea>
+      <div class="row"><button class="primary" id="importGo">Import</button><span class="muted" id="importMsg"></span></div>
+    </div>
+    <div class="card">
       <h2>Add staff</h2>
       <div class="row" style="gap:8px">
         <input id="nsName" placeholder="Name" style="flex:1;min-width:140px">
@@ -368,6 +379,8 @@ async function renderOwner(){
   el('sync').onclick = syncLeads;
   el('harden').onclick = hardenPerms;
   el('nsAdd').onclick = addStaff;
+  el('importGo').onclick = doImport;
+  loadStaffToday();
   renderStaffList(staff);
   renderCandidates();
   document.querySelectorAll('#srcChips [data-src]').forEach(b => {
@@ -884,11 +897,21 @@ function renderStaff(){
           <div class="muted">${esc(profile.staffRole || 'staff')} &middot; ${esc(profile.referralCode || '')}</div></div>
         <button class="ghost" id="out" style="padding:9px 12px">Sign out</button>
       </div>
-      <div class="muted" style="margin-top:8px">Your leads only. Next sale worth <b style="color:var(--yellow)">${(parseSlabs()[0] || {}).pct || 0}%</b> at the base slab.</div>
+      <div class="muted" style="margin-top:8px">Your calls and leads only. Next sale worth <b style="color:var(--yellow)">${(parseSlabs()[0] || {}).pct || 0}%</b> at the base slab.</div>
     </div>
+    <div class="card" style="padding:13px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div><b>Target: ${TARGET_DIALS} dials</b>
+          <div class="muted">${CALL_WINDOW}. Log the call before you dial the next one.</div></div>
+        <div style="text-align:right"><b id="dialCount" style="font-size:20px;color:var(--yellow)">0</b><div class="muted">logged today</div></div>
+      </div>
+    </div>
+    <div id="calls"><div class="card"><div class="muted">Loading your call list\u2026</div></div></div>
+    <div id="reportCard"></div>
     ${salesKit()}
     <div id="myList"><div class="card"><div class="muted">Loading your leads\u2026</div></div></div>`;
   el('out').onclick = signOut;
+  loadCalls();
   loadMyLeads();
 }
 
@@ -1024,6 +1047,182 @@ async function signOut(){
   session = null; profile = null;
   renderSignIn('Signed out.');
 }
+
+// ---------- today's call list + daily report (added 2026-12-27) ----------
+const TARGET_DIALS = 25;
+const CALL_WINDOW = '9:30 AM - 7:00 PM, Monday to Saturday';
+let callRows = [];
+
+function istDay(ms){ return new Date((ms || Date.now()) + 19800000).toISOString().slice(0, 10); }
+function digitsOnly(s){ return String(s || '').replace(/[^0-9]/g, ''); }
+function isMobile(n){ const d = digitsOnly(n); return d.length === 10 && /^[6-9]/.test(d); }
+function waNum(row){ if (isMobile(row.phone)) return row.phone; if (isMobile(row.phone2)) return row.phone2; return ''; }
+function waHref(num, text){
+  const d = digitsOnly(num);
+  const full = d.length === 10 ? '91' + d : d;
+  return 'https://wa.me/' + full + (text ? '?text=' + encodeURIComponent(text) : '');
+}
+const OUTCOMES = [['called', 'Called'], ['no_answer', 'No answer'], ['interested', 'Interested'], ['not_interested', 'Not interested']];
+const SOURCE_LABEL = {business: 'Website work - businesses', builder: 'Builders', broker: 'Brokers', buyer: 'Buyer enquiries'};
+
+function callCard(d){
+  const mobile = waNum(d);
+  const out = d.outcome || '';
+  const chips = OUTCOMES.map(([k, l]) =>
+    `<button data-out="${esc(k)}" data-call="${esc(d.$id)}" class="${out === k ? 'primary' : 'ghost'}" style="padding:7px 9px;font-size:12px">${esc(l)}</button>`).join('');
+  return `<div style="border-top:1px solid rgba(255,255,255,.08);padding:10px 0" data-row="${esc(d.$id)}">
+    <b>${esc(d.name)}</b>
+    <div class="muted">${esc(d.area || '')}</div>
+    <div class="muted">${esc(fmtPhone(d.phone))}${d.phone2 ? ' \u00b7 ' + esc(fmtPhone(d.phone2)) : ''}${d.kind === 'landline' ? ' \u00b7 landline' : ''}</div>
+    <div class="row" style="margin-top:7px">
+      <a href="tel:${esc(digitsOnly(d.phone))}" style="text-decoration:none"><button style="padding:8px 11px">Call</button></a>
+      ${mobile ? `<a href="${esc(waHref(mobile, d.message))}" target="_blank" rel="noopener" style="text-decoration:none"><button class="primary" style="padding:8px 11px">WhatsApp</button></a>` : ''}
+    </div>
+    <div class="row" style="margin-top:6px">${chips}</div>
+    ${(!mobile && d.message) ? `<details style="margin-top:6px"><summary class="muted" style="cursor:pointer">Say this on the call</summary><div class="muted" style="white-space:pre-wrap;margin-top:4px">${esc(d.message)}</div></details>` : ''}
+  </div>`;
+}
+
+async function loadCalls(){
+  const box = el('calls');
+  if (!box) return;
+  let rows = [];
+  try{
+    const r = await (db._list || db.listDocuments).call(db, DB, 'calls', [sdk.Query.equal('userId', me.$id), sdk.Query.limit(100), sdk.Query.orderAsc('sortOrder')]);
+    rows = r.documents || r.rows || [];
+  }catch(e){
+    box.innerHTML = `<div class="card"><div class="err">Could not load your call list: ${esc(e.message)}</div></div>`;
+    loadReport();
+    return;
+  }
+  callRows = rows;
+  if (!rows.length){
+    box.innerHTML = '<div class="card"><div class="muted">No call list has been loaded for you yet.</div></div>';
+    loadReport();
+    return;
+  }
+  const day = istDay();
+  box.innerHTML = Object.keys(SOURCE_LABEL).filter(g => rows.some(r => r.source === g)).map(g => {
+    const list = rows.filter(r => r.source === g);
+    const done = list.filter(r => r.outcomeDay === day).length;
+    return `<div class="card" style="padding:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <b>${esc(SOURCE_LABEL[g])}</b><span class="muted">${done}/${list.length} logged today</span>
+      </div>
+      ${list.map(callCard).join('')}
+    </div>`;
+  }).join('');
+  box.querySelectorAll('[data-out]').forEach(b => { b.onclick = () => setOutcome(b.dataset.call, b.dataset.out, b); });
+  updateDialCount();
+  loadReport();
+}
+
+async function setOutcome(callId, outcome, btn){
+  if (btn){ btn.disabled = true; }
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/call-outcome', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({callId, outcome, jwt})});
+    const j = await r.json();
+    if (!j.ok) alert(j.error || 'Could not save');
+  }catch(e){ alert('Could not save: ' + e.message); }
+  await loadCalls();
+}
+
+function updateDialCount(){
+  const box = el('dialCount');
+  if (!box) return;
+  const day = istDay();
+  box.textContent = String(callRows.filter(r => r.outcomeDay === day).length);
+}
+
+async function loadReport(){
+  const box = el('reportCard');
+  if (!box) return;
+  const day = istDay();
+  let rep = null;
+  try{
+    const r = await (db._list || db.listDocuments).call(db, DB, 'dayreports', [sdk.Query.equal('userId', me.$id), sdk.Query.equal('day', day), sdk.Query.limit(1)]);
+    rep = (r.documents || r.rows || [])[0] || null;
+  }catch(e){}
+  const taps = callRows.filter(r => r.outcomeDay === day);
+  const auto = {
+    dials: taps.length,
+    replies: taps.filter(r => r.outcome === 'interested' || r.outcome === 'not_interested').length,
+    interested: taps.filter(r => r.outcome === 'interested').length
+  };
+  const v = k => rep ? Number(rep[k] || 0) : auto[k];
+  const sent = rep && rep.submittedAt ? new Date(Number(rep.submittedAt) + 19800000).toISOString().slice(11, 16) : '';
+  box.innerHTML = `<div class="card">
+    <h2>Daily report &middot; ${esc(day)}</h2>
+    <div class="muted">${sent ? 'Submitted at ' + esc(sent) + ' IST. Change anything and submit again.' : 'Pre-filled from your taps today. Change anything that is wrong, then submit once.'}</div>
+    <div class="row" style="margin-top:10px;gap:8px">
+      <div style="flex:1;min-width:64px"><div class="muted">Dials</div><input id="repDials" type="number" inputmode="numeric" value="${v('dials')}"></div>
+      <div style="flex:1;min-width:64px"><div class="muted">Replies</div><input id="repReplies" type="number" inputmode="numeric" value="${v('replies')}"></div>
+      <div style="flex:1;min-width:64px"><div class="muted">Interested</div><input id="repInterested" type="number" inputmode="numeric" value="${v('interested')}"></div>
+      <div style="flex:1;min-width:64px"><div class="muted">Sales</div><input id="repSales" type="number" inputmode="numeric" value="${rep ? Number(rep.sales || 0) : 0}"></div>
+    </div>
+    <div style="margin-top:8px"><div class="muted">Notes - who said what, who wants a callback</div>
+      <textarea id="repNotes" rows="3" placeholder="Example: Vaidya Homes asked for a callback on Monday, wants 2% commission">${esc(rep ? (rep.notes || '') : '')}</textarea></div>
+    <div class="row" style="margin-top:8px"><button class="primary" id="repGo">Submit today's report</button></div>
+    <div class="muted" id="repMsg" style="margin-top:6px">${rep ? 'Submitted.' : ''}</div>
+  </div>`;
+  el('repGo').onclick = submitReport;
+}
+
+async function submitReport(){
+  const btn = el('repGo');
+  btn.disabled = true; btn.textContent = 'Saving\u2026';
+  const payload = {
+    day: istDay(),
+    dials: el('repDials').value, replies: el('repReplies').value,
+    interested: el('repInterested').value, sales: el('repSales').value,
+    notes: el('repNotes').value
+  };
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/day-report', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(Object.assign({jwt}, payload))});
+    const j = await r.json();
+    if (!j.ok){ alert(j.error || 'Could not save'); btn.disabled = false; btn.textContent = "Submit today's report"; return; }
+    el('repMsg').textContent = 'Submitted. Thank you.';
+    loadReport();
+  }catch(e){ alert('Could not save: ' + e.message); btn.disabled = false; btn.textContent = "Submit today's report"; }
+}
+
+// ---------- owner: staff management view ----------
+async function loadStaffToday(){
+  const box = el('staffToday');
+  if (!box) return;
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/team-digest', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({jwt})});
+    const j = await r.json();
+    if (!j.ok){ box.innerHTML = `<div class="err">${esc(j.error || 'Could not load')}</div>`; return; }
+    const rows = j.staff.map(s => {
+      return `<tr><td>${esc(s.name)}</td><td>${s.dials}</td><td>${s.replies}</td><td>${s.interested}</td><td>${s.sales}</td><td>${s.lastDay ? esc(s.lastDay) : 'never'}</td><td>${s.silent === null ? '\u2014' : s.silent}</td><td><span class="pill ${s.status === 'ok' ? '' : 'grey'}">${esc(s.status)}</span></td></tr>`;
+    }).join('') || '<tr><td colspan="8" class="muted">No staff yet.</td></tr>';
+    box.innerHTML = `<table><tr><th>Name</th><th>Dials</th><th>Replies</th><th>Interested</th><th>Sales</th><th>Last report</th><th>Silent days</th><th>Status</th></tr>${rows}</table>
+      <div class="muted" style="margin-top:8px">Day total: ${j.totals.dials} dials \u00b7 ${j.totals.replies} replies \u00b7 ${j.totals.interested} interested \u00b7 ${j.totals.sales} sales \u00b7 ${j.totals.reported}/${j.totals.staff} reported \u00b7 ${j.totals.taps} taps logged</div>
+      <pre id="digest" style="white-space:pre-wrap;font-size:12px;opacity:.8;margin-top:10px">${esc(j.digest)}</pre>`;
+  }catch(e){ box.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+async function doImport(){
+  const msg = el('importMsg');
+  let rows;
+  try{ rows = JSON.parse(el('importJson').value || '[]'); }
+  catch(e){ msg.className = 'err'; msg.textContent = 'That is not valid JSON.'; return; }
+  if (!Array.isArray(rows) || !rows.length){ msg.className = 'err'; msg.textContent = 'Paste an array of rows.'; return; }
+  msg.className = 'muted'; msg.textContent = 'Importing ' + rows.length + ' rows\u2026';
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/calls-import', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({rows, replace: true, jwt})});
+    const j = await r.json();
+    if (!j.ok){ msg.className = 'err'; msg.textContent = j.error || 'Import failed'; return; }
+    msg.className = 'ok';
+    msg.textContent = 'Created ' + j.created + ', updated ' + j.updated + ', removed ' + j.deleted + (j.failed ? ', failed ' + j.failed + ' (' + (j.firstError || '') + ')' : '') + '.';
+  }catch(e){ msg.className = 'err'; msg.textContent = 'Import failed: ' + e.message; }
+}
+
 
 boot();
 </script>

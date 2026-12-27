@@ -547,6 +547,187 @@ async function formSync(env){
   return json(Object.assign({ok: out.failed === 0, auth: token ? 'service_account' : 'public_csv'}, out, {at: new Date().toISOString()}));
 }
 
+
+// ---------- staff call lists + daily reports (added 2026-12-27) ----------
+const CALLS = ENDPOINT + '/tablesdb/' + DB + '/tables/calls/rows';
+const REPORTS = ENDPOINT + '/tablesdb/' + DB + '/tables/dayreports/rows';
+
+function istDayStr(ms){
+  return new Date((ms || Date.now()) + 19800000).toISOString().slice(0, 10);
+}
+
+// Resolve the caller from a session JWT and load their profile row.
+async function whoIs(request, env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return {err: json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500)};
+  const body = await request.json().catch(() => null);
+  if (!body || !body.jwt) return {err: json({ok:false, error:'jwt is required'}, 400)};
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+  const acct = await fetch(ENDPOINT + '/account', {headers: {'X-Appwrite-Project': PROJECT, 'X-Appwrite-JWT': body.jwt}});
+  if (!acct.ok) return {err: json({ok:false, error:'session not valid'}, 401)};
+  const caller = await acct.json();
+  const prof = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + caller.$id, {headers});
+  if (!prof.ok) return {err: json({ok:false, error:'no profile'}, 403)};
+  return {body, caller, profile: await prof.json(), headers, key};
+}
+
+function callRowId(userId, source, name, phone){
+  return 'k' + rowId(userId + '|' + source + '|' + name + '|' + phone).slice(1);
+}
+
+// Owner only: put each staff member's call list in the app. Rows are keyed by
+// user + source + name + phone, so a re-import updates instead of duplicating.
+async function callsImport(request, env){
+  const w = await whoIs(request, env);
+  if (w.err) return w.err;
+  if (w.profile.role !== 'owner') return json({ok:false, error:'only the owner imports call lists'}, 403);
+  const rows = Array.isArray(w.body.rows) ? w.body.rows : null;
+  if (!rows || !rows.length) return json({ok:false, error:'rows[] is required'}, 400);
+  const headers = w.headers;
+  const out = {created: 0, updated: 0, deleted: 0, failed: 0, firstError: '', users: []};
+  const seen = {};
+  for (const r of rows){
+    const userId = String(r.userId || '');
+    if (!userId){ out.failed++; continue; }
+    const id = callRowId(userId, String(r.source || 'business'), String(r.name || ''), String(r.phone || ''));
+    (seen[userId] = seen[userId] || []).push(id);
+    const data = {
+      userId, userName: String(r.userName || '').slice(0, 120), source: String(r.source || 'business').slice(0, 24),
+      name: String(r.name || '').slice(0, 200), area: String(r.area || '').slice(0, 200),
+      phone: String(r.phone || '').slice(0, 32), phone2: String(r.phone2 || '').slice(0, 32),
+      kind: String(r.kind || 'mobile').slice(0, 16), message: String(r.message || '').slice(0, 3900),
+      sortOrder: Number(r.sortOrder) || 0, active: true
+    };
+    const perms = ['read("user:' + userId + '")', 'update("user:' + userId + '")',
+      'read("user:' + OWNER + '")', 'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")'];
+    const u = await fetch(CALLS + '/' + id, {method:'PATCH', headers, body: JSON.stringify({data})});
+    if (u.ok){ out.updated++; continue; }
+    if (u.status === 404){
+      const c = await fetch(CALLS, {method:'POST', headers, body: JSON.stringify({
+        rowId: id, data: Object.assign({}, data, {outcome: '', outcomeAt: 0, outcomeDay: '', note: ''}), permissions: perms})});
+      if (c.ok){ out.created++; continue; }
+      out.failed++; if (!out.firstError) out.firstError = 'create ' + c.status + ' ' + (await c.text()).slice(0, 160);
+      continue;
+    }
+    out.failed++; if (!out.firstError) out.firstError = 'patch ' + u.status + ' ' + (await u.text()).slice(0, 160);
+  }
+  if (w.body.replace){
+    for (const userId of Object.keys(seen)){
+      const q = encodeURIComponent('equal("userId", ["' + userId + '"])');
+      const lr = await fetch(CALLS + '?queries[]=' + q + '&queries[]=' + encodeURIComponent('limit(200)'), {headers});
+      if (!lr.ok) continue;
+      const list = (await lr.json()).rows || [];
+      for (const row of list){
+        if (seen[userId].indexOf(row.$id) >= 0) continue;
+        const d = await fetch(CALLS + '/' + row.$id, {method:'DELETE', headers});
+        if (d.ok) out.deleted++;
+      }
+    }
+  }
+  out.users = Object.keys(seen).map(u => ({userId: u, rows: seen[u].length}));
+  return json(Object.assign({ok: out.failed === 0}, out));
+}
+
+// Staff tap an outcome on one call. Feeds the daily report.
+async function callOutcome(request, env){
+  const w = await whoIs(request, env);
+  if (w.err) return w.err;
+  const outcome = String(w.body.outcome || '');
+  if (['', 'called', 'no_answer', 'interested', 'not_interested'].indexOf(outcome) < 0) return json({ok:false, error:'unknown outcome'}, 400);
+  if (!w.body.callId) return json({ok:false, error:'callId is required'}, 400);
+  const cur = await fetch(CALLS + '/' + w.body.callId, {headers: w.headers});
+  if (!cur.ok) return json({ok:false, error:'call not found'}, 404);
+  const row = await cur.json();
+  if (w.profile.role !== 'owner' && row.userId !== w.caller.$id) return json({ok:false, error:'that call is not on your list'}, 403);
+  const now = Date.now();
+  const day = istDayStr(now);
+  const r = await fetch(CALLS + '/' + w.body.callId, {method:'PATCH', headers: w.headers,
+    body: JSON.stringify({data: {outcome, outcomeAt: now, outcomeDay: day}})});
+  if (!r.ok) return json({ok:false, error:'save failed ' + r.status + ' ' + (await r.text()).slice(0, 160)}, 502);
+  return json({ok:true, callId: w.body.callId, outcome, day});
+}
+
+// One report per person per day, keyed by user + day.
+async function dayReport(request, env){
+  const w = await whoIs(request, env);
+  if (w.err) return w.err;
+  const day = String(w.body.day || istDayStr(Date.now())).slice(0, 10);
+  const num = v => Math.max(0, Math.min(500, Math.round(Number(v) || 0)));
+  const data = {
+    userId: w.caller.$id, name: String(w.profile.name || w.caller.email || '').slice(0, 120), day,
+    dials: num(w.body.dials), replies: num(w.body.replies), interested: num(w.body.interested), sales: num(w.body.sales),
+    notes: String(w.body.notes || '').slice(0, 900), submittedAt: Date.now()
+  };
+  const id = 'r' + rowId(w.caller.$id + '|' + day).slice(1);
+  const perms = ['read("user:' + w.caller.$id + '")', 'read("user:' + OWNER + '")',
+    'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")'];
+  const u = await fetch(REPORTS + '/' + id, {method:'PATCH', headers: w.headers, body: JSON.stringify({data})});
+  if (!u.ok){
+    if (u.status !== 404) return json({ok:false, error:'save failed ' + u.status + ' ' + (await u.text()).slice(0, 160)}, 502);
+    const c = await fetch(REPORTS, {method:'POST', headers: w.headers, body: JSON.stringify({rowId: id, data, permissions: perms})});
+    if (!c.ok) return json({ok:false, error:'save failed ' + c.status + ' ' + (await c.text()).slice(0, 160)}, 502);
+  }
+  return json({ok:true, day, submittedAt: data.submittedAt, dials: data.dials, replies: data.replies,
+    interested: data.interested, sales: data.sales});
+}
+
+// Owner view: who reported today, who did not, and the warning ladder.
+async function teamDigest(request, env){
+  const w = await whoIs(request, env);
+  if (w.err) return w.err;
+  if (w.profile.role !== 'owner') return json({ok:false, error:'owner only'}, 403);
+  const headers = w.headers;
+  const day = istDayStr(Date.now());
+  const profRes = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows?queries[]=' + encodeURIComponent('limit(100)'), {headers});
+  const profiles = ((await profRes.json()).rows || []).filter(p => p.role === 'staff');
+  const repRes = await fetch(REPORTS + '?queries[]=' + encodeURIComponent('limit(500)'), {headers});
+  const reports = (await repRes.json()).rows || [];
+  const callRes = await fetch(CALLS + '?queries[]=' + encodeURIComponent('equal("outcomeDay", ["' + day + '"])') + '&queries[]=' + encodeURIComponent('limit(500)'), {headers});
+  const calls = (await callRes.json()).rows || [];
+
+  const dayMs = 86400000;
+  const staff = profiles.map(p => {
+    const mine = reports.filter(r => r.userId === p.$id).sort((a, b) => String(b.day).localeCompare(String(a.day)));
+    const today = mine.find(r => r.day === day) || null;
+    const last = today || mine[0] || null;
+    const taps = calls.filter(c => c.userId === p.$id);
+    const tapCounts = {
+      dials: taps.length,
+      replies: taps.filter(c => c.outcome === 'interested' || c.outcome === 'not_interested').length,
+      interested: taps.filter(c => c.outcome === 'interested').length
+    };
+    let silent = null, status = 'no report yet';
+    if (last){
+      silent = Math.max(0, Math.round((Date.parse(day) - Date.parse(last.day)) / dayMs));
+      status = silent >= 3 ? 'replace' : silent === 2 ? 'warning' : 'ok';
+    }
+    return {
+      userId: p.$id, name: p.name || p.email || p.$id, active: p.active !== false,
+      reportedToday: !!today,
+      dials: today ? today.dials : 0, replies: today ? today.replies : 0,
+      interested: today ? today.interested : 0, sales: today ? today.sales : 0,
+      notes: today ? today.notes : '',
+      taps: tapCounts,
+      lastDay: last ? last.day : '', silent, status
+    };
+  });
+  const totals = {
+    staff: staff.length, reported: staff.filter(s => s.reportedToday).length,
+    dials: staff.reduce((n, s) => n + s.dials, 0), replies: staff.reduce((n, s) => n + s.replies, 0),
+    interested: staff.reduce((n, s) => n + s.interested, 0), sales: staff.reduce((n, s) => n + s.sales, 0),
+    taps: staff.reduce((n, s) => n + s.taps.dials, 0)
+  };
+  const digest = [day + ' staff report'].concat(staff.map(s =>
+    s.name + ' | dials ' + s.dials + ' (taps ' + s.taps.dials + ') | replies ' + s.replies +
+    ' | interested ' + s.interested + ' | sales ' + s.sales + ' | last ' + (s.lastDay || 'never') +
+    ' | silent ' + (s.silent === null ? '-' : s.silent) + ' | ' + s.status +
+    (s.notes ? ' | note: ' + s.notes : '')
+  )).concat(['TOTAL dials ' + totals.dials + ' | interested ' + totals.interested + ' | sales ' + totals.sales +
+    ' | reported ' + totals.reported + '/' + totals.staff]).join('\n');
+  return json({ok:true, day, staff, totals, digest});
+}
+
+
 export default {
   async fetch(request, env){
     const url = new URL(request.url);
@@ -588,6 +769,26 @@ export default {
       const given = request.headers.get('x-sync-token') || url.searchParams.get('token') || '';
       if (!guard || given !== guard) return json({ok:false, error:'not allowed'}, 401);
       try{ return await run(env, url); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
+    if (url.pathname === '/api/calls-import'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await callsImport(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
+    if (url.pathname === '/api/call-outcome'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await callOutcome(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
+    if (url.pathname === '/api/day-report'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await dayReport(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
+    if (url.pathname === '/api/team-digest'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await teamDigest(request, env); }
       catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
     }
     return env.ASSETS.fetch(request);

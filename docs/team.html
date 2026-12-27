@@ -502,36 +502,125 @@ async function addStaff(){
   btn.disabled = false; btn.textContent = 'Add staff';
 }
 
+function leadPhone(d){
+  try{ const a = JSON.parse(d.phonesJson || '[]'); return a.length ? a[0].number : ''; }catch(e){ return ''; }
+}
+function mapUrl(d){
+  return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent((d.address || '') + ', ' + (d.city || '') + ', ' + (d.state || ''));
+}
+function statusChip(d, key, label){
+  const cur = (d.status === 'assigned' || !d.status) ? 'new' : d.status;
+  const on = cur === key;
+  return `<button data-st="${key}" data-lead="${esc(d.$id)}" style="padding:8px 11px;font-size:12.5px;border-radius:999px;${on ? 'background:rgba(255,210,63,.18);border-color:rgba(255,210,63,.5);color:#ffd23f' : 'background:rgba(255,255,255,.05)'}">${label}</button>`;
+}
+function leadCard(d){
+  const ph = leadPhone(d);
+  return `<div class="card" style="padding:13px" data-card="${esc(d.$id)}">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+      <div style="flex:1">
+        <b style="font-size:15.5px">${esc(d.address)}</b>
+        <div class="muted">${esc(d.city)}, ${esc(d.state)} &middot; ${esc(d.signal)} &middot; score ${esc(d.score)}</div>
+        ${d.owner ? `<div class="muted">Owner: ${esc(d.owner)}</div>` : ''}
+      </div>
+      <span class="pill ${(d.status || 'new') === 'converted' ? '' : 'grey'}">${(d.status || 'new') === 'converted' ? 'SOLD ' + money(d.convertedValue) : esc((d.status || 'new').replace('_',' '))}</span>
+    </div>
+    <div class="row" style="margin-top:9px">
+      ${ph ? `<a href="tel:${esc(ph)}" style="text-decoration:none"><button style="padding:9px 12px">Call ${esc(ph)}</button></a>` : ''}
+      <a href="${mapUrl(d)}" target="_blank" rel="noopener" style="text-decoration:none"><button style="padding:9px 12px">Map</button></a>
+      <button data-call="${esc(d.$id)}" style="padding:9px 12px">Log call</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      ${statusChip(d,'new','New')}${statusChip(d,'contacted','Contacted')}${statusChip(d,'interested','Interested')}${statusChip(d,'not_now','Not now')}
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input data-note="${esc(d.$id)}" placeholder="Add a note" style="flex:1;margin:0;padding:9px;font-size:13.5px">
+      <button data-save="${esc(d.$id)}" style="padding:9px 12px">Save</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input data-amt="${esc(d.$id)}" inputmode="numeric" placeholder="Sold for \u20b9" value="${d.convertedValue ? d.convertedValue : ''}" style="flex:1;margin:0;padding:9px;font-size:13.5px">
+      <button class="primary" data-sold="${esc(d.$id)}" style="padding:9px 12px">Mark sold</button>
+    </div>
+    ${d.note ? `<div class="muted" style="margin-top:8px;white-space:pre-wrap">${esc(d.note)}</div>` : ''}
+  </div>`;
+}
+
+async function staffLeadAction(leadId, payload){
+  const jwt = (await account.createJWT()).jwt;
+  const r = await fetch('/api/lead', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(Object.assign({leadId, jwt}, payload))});
+  return await r.json().catch(() => ({ok:false, error:'bad response ' + r.status}));
+}
+
 function renderStaff(){
   el('app').innerHTML = `
-    <div class="card">
-      <h2>${esc(profile.name || me.email)}</h2>
-      <div class="row"><span class="pill">${esc(profile.staffRole || 'staff')}</span><span class="pill grey">${profile.active ? 'active' : 'paused'}</span></div>
-      <div style="height:12px"></div>
-      <div class="muted">Your referral code: <b style="color:var(--yellow)">${esc(profile.referralCode || '—')}</b></div>
-      <div style="height:12px"></div>
-      <div class="row"><button class="ghost" id="out">Sign out</button></div>
+    <div class="card" style="padding:13px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div><b style="font-size:16px">${esc(profile.name || me.email)}</b>
+          <div class="muted">${esc(profile.staffRole || 'staff')} &middot; ${esc(profile.referralCode || '')}</div></div>
+        <button class="ghost" id="out" style="padding:9px 12px">Sign out</button>
+      </div>
+      <div class="muted" style="margin-top:8px">Your leads only. Next sale worth <b style="color:var(--yellow)">${(parseSlabs()[0] || {}).pct || 0}%</b> at the base slab.</div>
     </div>
-    <div class="card">
-      <h2>What your next sale is worth</h2>
-      ${slabTable()}
-    </div>
-    <div class="card">
-      <h2>Assigned leads</h2>
-      <div id="myLeads" class="muted">Loading\u2026</div>
-    </div>`;
+    <div id="myList"><div class="card"><div class="muted">Loading your leads\u2026</div></div></div>`;
   el('out').onclick = signOut;
-  const box = el('myLeads');
-  (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(50), sdk.Query.orderDesc('score')])
-    .then(r => {
-      const rows = r.documents || r.rows || [];
-      if (!rows.length){ box.textContent = 'Nothing assigned to you yet.'; return; }
-      box.innerHTML = rows.map(d => `<div style="border-top:1px solid rgba(255,255,255,.07);padding:9px 0">
-        <b>${esc(d.address)}</b>
-        <div class="muted">${esc(d.city)}, ${esc(d.state)} \u00b7 ${esc(d.signal)} \u00b7 ${esc(d.score)}</div>
-      </div>`).join('');
-    })
-    .catch(e => { box.textContent = 'Could not read your leads: ' + e.message; });
+  loadMyLeads();
+}
+
+async function loadMyLeads(){
+  const box = el('myList');
+  let rows = [];
+  try{
+    const r = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(50), sdk.Query.orderDesc('score')]);
+    rows = r.documents || r.rows || [];
+  }catch(e){ box.innerHTML = `<div class="card"><div class="err">Could not load your leads: ${esc(e.message)}</div></div>`; return; }
+  if (!rows.length){ box.innerHTML = '<div class="card"><div class="muted">Nothing assigned to you yet. Abhijith assigns leads from the owner screen.</div></div>'; return; }
+  box.innerHTML = rows.map(leadCard).join('');
+  const refresh = async (id) => {
+    const r = await (db.getRow || db.getDocument).call(db, DB, 'leads', id).catch(() => null);
+    if (!r) return;
+    const card = box.querySelector(`[data-card="${id}"]`);
+    if (card) card.outerHTML = leadCard(r);
+    wire();
+  };
+  const wire = () => {
+    box.querySelectorAll('[data-st]').forEach(b => {
+      b.onclick = async () => {
+        const j = await staffLeadAction(b.dataset.lead, {action:'status', status: b.dataset.st});
+        if (!j.ok) alert(j.error || 'Could not save');
+        refresh(b.dataset.lead);
+      };
+    });
+    box.querySelectorAll('[data-call]').forEach(b => {
+      b.onclick = async () => {
+        b.disabled = true;
+        const j = await staffLeadAction(b.dataset.call, {action:'call'});
+        if (!j.ok) alert(j.error || 'Could not save');
+        refresh(b.dataset.call);
+      };
+    });
+    box.querySelectorAll('[data-save]').forEach(b => {
+      b.onclick = async () => {
+        const id = b.dataset.save;
+        const inp = box.querySelector(`input[data-note="${id}"]`);
+        if (!inp.value.trim()){ alert('Write the note first'); return; }
+        const j = await staffLeadAction(id, {action:'note', note: inp.value});
+        if (!j.ok) alert(j.error || 'Could not save');
+        refresh(id);
+      };
+    });
+    box.querySelectorAll('[data-sold]').forEach(b => {
+      b.onclick = async () => {
+        const id = b.dataset.sold;
+        const inp = box.querySelector(`input[data-amt="${id}"]`);
+        const v = Number(String(inp.value || '').replace(/[^0-9.]/g, ''));
+        if (!(v > 0)){ alert('The sale value is needed - type what the lead paid.'); return; }
+        b.disabled = true;
+        const j = await staffLeadAction(id, {action:'sold', amount: v});
+        if (!j.ok) alert(j.error || 'Could not save');
+        refresh(id);
+      };
+    });
+  };
+  wire();
 }
 
 async function signOut(){

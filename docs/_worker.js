@@ -175,9 +175,71 @@ async function staff(request, env){
   return json({ok:true, userId: user.$id, email, name, staffRole, referralCode});
 }
 
+
+// Staff actions on their own leads. Writes go through the key so ownership is
+// checked here, not in the browser: a staff session cannot touch a lead that
+// is not assigned to them, and cannot mark someone else's lead sold.
+async function leadAction(request, env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
+  const body = await request.json().catch(() => null);
+  if (!body || !body.jwt || !body.leadId) return json({ok:false, error:'jwt and leadId are required'}, 400);
+
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+  const acct = await fetch(ENDPOINT + '/account', {headers: {'X-Appwrite-Project': PROJECT, 'X-Appwrite-JWT': body.jwt}});
+  if (!acct.ok) return json({ok:false, error:'session not valid'}, 401);
+  const caller = await acct.json();
+
+  const prof = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + caller.$id, {headers});
+  if (!prof.ok) return json({ok:false, error:'no profile'}, 403);
+  const profile = await prof.json();
+
+  const leadRes = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/leads/rows/' + body.leadId, {headers});
+  if (!leadRes.ok) return json({ok:false, error:'lead not found'}, 404);
+  const lead = await leadRes.json();
+
+  const isOwner = profile.role === 'owner';
+  if (!isOwner && lead.assigneeId !== caller.$id) return json({ok:false, error:'that lead is not assigned to you'}, 403);
+
+  const patch = {updatedAt: Date.now()};
+  const stamp = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  const action = String(body.action || '');
+
+  if (action === 'status'){
+    const ok = ['new', 'contacted', 'interested', 'not_now'];
+    if (!ok.includes(body.status)) return json({ok:false, error:'status must be one of ' + ok.join(', ')}, 400);
+    patch.status = body.status;
+  } else if (action === 'note'){
+    const note = String(body.note || '').trim().slice(0, 500);
+    if (!note) return json({ok:false, error:'write a note first'}, 400);
+    patch.note = (lead.note ? lead.note + '\n' : '') + stamp + ' - ' + note;
+  } else if (action === 'call'){
+    patch.note = (lead.note ? lead.note + '\n' : '') + stamp + ' - call logged';
+    if (!lead.status || lead.status === 'new' || lead.status === 'assigned') patch.status = 'contacted';
+  } else if (action === 'sold'){
+    const amount = Number(body.amount);
+    if (!(amount > 0)) return json({ok:false, error:'the sale value is needed to work out the commission'}, 400);
+    patch.status = 'converted';
+    patch.convertedValue = amount;
+  } else {
+    return json({ok:false, error:'unknown action'}, 400);
+  }
+
+  const r = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/leads/rows/' + body.leadId, {method:'PATCH', headers, body: JSON.stringify({data: patch})});
+  const t = await r.text();
+  if (!r.ok) return json({ok:false, error:'save failed ' + r.status + ' ' + t.slice(0,200)}, 502);
+  const row = JSON.parse(t);
+  return json({ok:true, leadId: row.$id, status: row.status, convertedValue: row.convertedValue, note: row.note, updatedAt: row.updatedAt});
+}
+
 export default {
   async fetch(request, env){
     const url = new URL(request.url);
+    if (url.pathname === '/api/lead'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await leadAction(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
     if (url.pathname === '/api/staff'){
       if (request.method !== 'POST' && request.method !== 'DELETE') return json({ok:false, error:'use POST or DELETE'}, 405);
       try{ return await staff(request, env); }

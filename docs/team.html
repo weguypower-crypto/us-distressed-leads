@@ -52,7 +52,7 @@ const ENDPOINT = 'https://nyc.cloud.appwrite.io/v1';
 const PROJECT = '6b3098ee0034940b827e';
 const DB = 'leads';
 
-let sdk = null, account = null, db = null, session = null, me = null, profile = null, settings = null;
+let sdk = null, account = null, db = null, session = null, me = null, profile = null, settings = null, leadSourceFilter = 'all';
 
 async function loadSdk(){
   const mod = await import('https://cdn.jsdelivr.net/npm/appwrite@17/+esm');
@@ -181,9 +181,11 @@ async function renderOwner(){
     const res = await (db._list || db.listDocuments).call(db, DB, 'profiles', [sdk.Query.limit(50)]);
     staff = res.documents || [];
   }catch(e){ staff = []; }
+  let leadTotal = 0;
   try{
     const lr = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(200)]);
     leads = lr.documents || lr.rows || [];
+    leadTotal = (typeof lr.total === 'number') ? lr.total : leads.length;
   }catch(e){ leads = []; }
 
   const stat = {};
@@ -249,7 +251,7 @@ async function renderOwner(){
     </div>
     <div class="card">
       <h2>Leads in the database</h2>
-      <div class="muted" id="leadCount">${leads.length} lead rows in the database</div>
+      <div class="muted" id="leadCount">${leadTotal} lead rows in the database</div>
       <div style="height:10px"></div>
       <div class="row"><button class="primary" id="sync">Sync HOT leads now</button></div>
       <div class="muted" style="margin-top:10px">Pulls the pipeline's latest HOT rows from the repo CSV into the database so they can be assigned. Runs inside your signed-in session - no key stored in the page.</div>
@@ -258,6 +260,11 @@ async function renderOwner(){
     <div class="card">
       <h2>Assign leads</h2>
       <div class="muted" id="assignHint">Loading leads\u2026</div>
+      <div class="row" style="margin-top:8px" id="srcChips">
+        <button data-src="all">All</button>
+        <button data-src="probate">Public record</button>
+        <button data-src="business">Business list</button>
+      </div>
       <div class="row" style="margin-top:8px"><button class="ghost" id="harden">Lock lead permissions</button></div>
       <div class="muted" style="margin-top:6px">Each lead becomes readable only by you and the staff member it is assigned to.</div>
       <div id="leadList" style="margin-top:10px"></div>
@@ -277,6 +284,9 @@ async function renderOwner(){
   el('harden').onclick = hardenPerms;
   el('nsAdd').onclick = addStaff;
   renderStaffList(staff);
+  document.querySelectorAll('#srcChips [data-src]').forEach(b => {
+    b.onclick = () => { leadSourceFilter = b.dataset.src; loadAssignable(staff); };
+  });
   loadAssignable(staff);
 }
 
@@ -366,8 +376,11 @@ async function hardenPerms(){
 async function loadAssignable(staff){
   const hint = el('assignHint'), box = el('leadList');
   let docs = [];
+  const q = [sdk.Query.limit(50), sdk.Query.orderDesc('score')];
+  if (leadSourceFilter === 'business') q.push(sdk.Query.equal('source', 'osm_business'));
+  if (leadSourceFilter === 'probate') q.push(sdk.Query.notEqual('source', 'osm_business'));
   try{
-    const res = await (db._list || db.listDocuments).call(db, DB, 'leads', [sdk.Query.limit(50), sdk.Query.orderDesc('score')]);
+    const res = await (db._list || db.listDocuments).call(db, DB, 'leads', q);
     docs = res.documents || res.rows || [];
   }catch(e){ hint.textContent = 'Could not read leads: ' + e.message; return; }
   if (!docs.length){ hint.textContent = 'No leads in the database yet - run the sync first.'; return; }
@@ -519,13 +532,13 @@ function leadCard(d){
     <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
       <div style="flex:1">
         <b style="font-size:15.5px">${esc(d.address)}</b>
-        <div class="muted">${esc(d.city)}, ${esc(d.state)} &middot; ${esc(d.signal)} &middot; score ${esc(d.score)}</div>
+        <div class="muted">${esc(d.city)}, ${esc(d.state)} &middot; ${esc(d.signal)} &middot; ${esc(d.source === 'osm_business' ? 'business list' : 'public record')}</div>
         ${d.owner ? `<div class="muted">Owner: ${esc(d.owner)}</div>` : ''}
       </div>
       <span class="pill ${(d.status || 'new') === 'converted' ? '' : 'grey'}">${(d.status || 'new') === 'converted' ? 'SOLD ' + money(d.convertedValue) : esc((d.status || 'new').replace('_',' '))}</span>
     </div>
     <div class="row" style="margin-top:9px">
-      ${ph ? `<a href="tel:${esc(ph)}" style="text-decoration:none"><button style="padding:9px 12px">Call ${esc(ph)}</button></a>` : ''}
+      ${ph ? `<a href="tel:${esc(String(ph).replace(/[^+0-9]/g, ''))}" style="text-decoration:none"><button class="primary" style="padding:10px 13px">Call ${esc(ph)}</button></a>` : ''}
       <a href="${mapUrl(d)}" target="_blank" rel="noopener" style="text-decoration:none"><button style="padding:9px 12px">Map</button></a>
       <button data-call="${esc(d.$id)}" style="padding:9px 12px">Log call</button>
     </div>

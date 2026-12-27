@@ -3,7 +3,8 @@
 const ENDPOINT = 'https://nyc.cloud.appwrite.io/v1';
 const PROJECT = '6b3098ee0034940b827e';
 const DB = 'leads';
-const CSV = 'https://raw.githubusercontent.com/weguypower-crypto/us-distressed-leads/main/data/leads.csv';
+const CSV_PROBATE = 'https://raw.githubusercontent.com/weguypower-crypto/us-distressed-leads/main/data/leads.csv';
+const CSV_BUSINESS = 'https://raw.githubusercontent.com/weguypower-crypto/us-distressed-leads/main/data/business_leads.csv';
 const OWNER = 'owner';
 
 function rowId(s){
@@ -31,34 +32,57 @@ function json(obj, status){
   return new Response(JSON.stringify(obj), {status: status || 200, headers: {'content-type': 'application/json', 'cache-control': 'no-store'}});
 }
 
-async function run(env){
+async function run(env, url){
   const key = env && env.APPWRITE_API_KEY;
   if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set on this Pages project'}, 500);
 
-  const res = await fetch(CSV + '?t=' + Date.now(), {cache:'no-store'});
-  if (!res.ok) return json({ok:false, error:'CSV fetch failed: ' + res.status}, 502);
-  const rows = parseCsv(await res.text());
-  const hot = rows.filter(r => (r.verdict || '').toUpperCase() === 'HOT').slice(0, 40);
-  if (!hot.length) return json({ok:true, created:0, updated:0, failed:0, note:'no HOT rows in the CSV'});
+  const offset = Math.max(0, Number(url && url.searchParams.get('offset')) || 0);
+  const limit = Math.min(30, Math.max(1, Number(url && url.searchParams.get('limit')) || 30));
 
   const base = ENDPOINT + '/tablesdb/' + DB + '/tables/leads/rows';
   const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
   const ownerPerms = ['read("user:' + OWNER + '")', 'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")'];
 
-  let created = 0, updated = 0, failed = 0, skipped = 0, firstError = '', calls = 0;
-  const BUDGET = 40; // free plan caps subrequests per invocation; leave room for the CSV and the final count
-  for (const r of hot){
-    if (calls >= BUDGET){ skipped++; continue; }
-    const key2 = rowId(r.address + '|' + r.signal);
-    const src = {
+  const all = [];
+  const csrf = CSV_PROBATE + '?t=' + Date.now();
+  const res = await fetch(csrf, {cache:'no-store'});
+  if (!res.ok) return json({ok:false, error:'probate CSV fetch failed: ' + res.status}, 502);
+  for (const r of parseCsv(await res.text())){
+    if ((r.verdict || '').toUpperCase() !== 'HOT') continue;
+    all.push({
       leadKey: r.address + '|' + r.signal,
       address: r.address || '', city: r.city || '', state: r.state || '', zip: r.zip || '',
       owner: r.owner || '', ownerMailing: r.owner_mailing || '',
       signal: r.signal || '', source: r.source || '', sourceUrl: r.source_url || '',
       why: r.why || '', score: Number(r.score) || 0, verdict: r.verdict || '',
-      amount: Number(r.amount) || 0, recordDate: r.date || ''
-    };
-    // update first: an existing row costs one call, a new one costs two
+      amount: Number(r.amount) || 0, recordDate: r.date || '', phonesJson: '[]'
+    });
+  }
+  const bres = await fetch(CSV_BUSINESS + '?t=' + Date.now(), {cache:'no-store'});
+  if (!bres.ok) return json({ok:false, error:'business CSV fetch failed: ' + bres.status}, 502);
+  for (const b of parseCsv(await bres.text())){
+    if (!b.name) continue;
+    const noSite = (b.has_website || '').toLowerCase() === 'no';
+    const phones = b.phone ? JSON.stringify([{number: b.phone, addedBy: 'osm', addedAt: Date.now(), verified: false}]) : '[]';
+    all.push({
+      leadKey: b.name + '|osm_business',
+      address: b.street ? (b.name + ', ' + b.street) : b.name,
+      city: b.city || '', state: 'Kerala', zip: '',
+      owner: '', ownerMailing: '',
+      signal: b.category || 'business', source: 'osm_business', sourceUrl: b.source_url || '',
+      why: noSite ? 'no website on file' : (b.website || ''),
+      score: noSite ? 55 : 35, verdict: 'BUSINESS',
+      amount: 0, recordDate: '', phonesJson: phones
+    });
+  }
+
+  const slice = all.slice(offset, offset + limit);
+  let created = 0, updated = 0, failed = 0, firstError = '', calls = 0;
+  const BUDGET = 44;
+
+  for (const src of slice){
+    if (calls >= BUDGET){ failed++; continue; }
+    const key2 = rowId(src.leadKey);
     calls++;
     const u = await fetch(base + '/' + key2, {method:'PATCH', headers, body: JSON.stringify({data: Object.assign({}, src, {updatedAt: Date.now()})})});
     if (u.ok){ updated++; continue; }
@@ -66,7 +90,7 @@ async function run(env){
       calls++;
       const c = await fetch(base, {method:'POST', headers, body: JSON.stringify({
         rowId: key2,
-        data: Object.assign({}, src, {assigneeId:'', status:'new', note:'', phonesJson:'[]', convertedValue:0, updatedAt: Date.now()}),
+        data: Object.assign({}, src, {assigneeId:'', status:'new', note:'', convertedValue:0, updatedAt: Date.now()}),
         permissions: ownerPerms
       })});
       if (c.ok){ created++; continue; }
@@ -82,10 +106,9 @@ async function run(env){
     if (lr.ok) total = (await lr.json()).total;
   }catch(e){}
 
-  return json({ok: failed === 0, created, updated, failed, skipped, total, firstError, hotRows: hot.length, calls, at: new Date().toISOString()});
+  const nextOffset = (offset + slice.length < all.length) ? (offset + slice.length) : null;
+  return json({ok: failed === 0, created, updated, failed, total, firstError, sourceRows: all.length, offset, nextOffset, calls, at: new Date().toISOString()});
 }
-
-
 
 // Owner-only: assign a lead and grant the assignee read/update on that one row.
 // Needs the key, because a browser session cannot grant another user's role.
@@ -255,7 +278,7 @@ export default {
       const guard = env && env.SYNC_TOKEN;
       const given = request.headers.get('x-sync-token') || url.searchParams.get('token') || '';
       if (!guard || given !== guard) return json({ok:false, error:'not allowed'}, 401);
-      try{ return await run(env); }
+      try{ return await run(env, url); }
       catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
     }
     return env.ASSETS.fetch(request);

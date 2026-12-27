@@ -60,6 +60,68 @@ def score(signal, amount, age_days, owner, has_geo):
     o = (owner or "").upper()
     if any(t in o for t in (" LLC", "LLC", " INC", "INC", "CORP", "HOLDINGS", "PROPERTIES")):
         base += 10
+"""
+US distressed / off-market property leads - free public data only.
+
+Sources (all open-data portals, no key, no login, no paid tier):
+  1. Baton Rouge, LA  - Adjudicated Property (state-owned after tax sale)
+  2. New Orleans, LA  - Sheriff Sales, lien foreclosures
+  3. Norfolk, VA      - Delinquent property taxes
+  4. Chicago, IL      - Open building violations (recent, serious codes)
+
+Writes data/leads.csv (scored) and data/report.txt (Malayalam summary).
+Nothing is scraped from any paid product. Standard library only.
+"""
+import csv, json, os, sys, urllib.parse, urllib.request
+from datetime import datetime, timezone, timedelta
+
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+UA = {"User-Agent": "distressed-leads/1.0 (public open-data research)"}
+NOW = datetime.now(timezone.utc)
+
+
+def socrata(domain, dataset, params, timeout=60):
+    q = urllib.parse.urlencode(params, safe="$:,'")
+    url = "https://%s/resource/%s.json?%s" % (domain, dataset, q)
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def money(v):
+    try:
+        return float(str(v).replace("$", "").replace(",", "").strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def days_since(s):
+    if not s or str(s).startswith("1900") or str(s).lower() == "null":
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return (NOW - d).days
+    except Exception:
+        return None
+
+
+def score(signal, amount, age_days, owner, has_geo):
+    base = {"adjudicated": 40, "sheriff_sale": 35, "delinquent_tax": 25,
+            "code_violation": 15, "fb_marketplace": 20}[signal]
+    if amount >= 5000:
+        base += 20
+    elif amount >= 1000:
+        base += 10
+    if age_days is not None:
+        if age_days <= 90:
+            base += 15
+        elif age_days <= 365:
+            base += 5
+    o = (owner or "").upper()
+    if any(t in o for t in (" LLC", "LLC", " INC", "INC", "CORP", "HOLDINGS", "PROPERTIES")):
+        base += 10
     if has_geo:
         base += 5
     base = min(base, 100)
@@ -76,6 +138,7 @@ WHY = {
     "sheriff_sale": "Lien foreclosure / sheriff sale case",
     "delinquent_tax": "Delinquent property tax on the books",
     "code_violation": "Open building violation",
+    "fb_marketplace": "Facebook Marketplace listing for a fixer/needs-work property",
 }
 
 
@@ -155,10 +218,59 @@ def chicago():
     return len(d)
 
 
+
+# --- Optional: Facebook Marketplace via Apify (his own free Apify credit) ---------
+# Runs only when APIFY_TOKEN is set (GitHub Actions secret). Hard-capped per run so a
+# daily job can never burn more than a small slice of the free monthly credit.
+APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "").strip()
+APIFY_ACTOR = "dtrungtin~facebook-marketplace-search"
+APIFY_TARGETS = [
+    ("https://www.facebook.com/marketplace/batonrouge/search/?query=fixer%20upper", "Baton Rouge", "LA"),
+    ("https://www.facebook.com/marketplace/neworleans/search/?query=needs%20work", "New Orleans", "LA"),
+]
+APIFY_MAX_ITEMS = 10
+APIFY_MAX_USD = 0.50  # per run ceiling
+
+
+def apify_facebook():
+    if not APIFY_TOKEN:
+        raise RuntimeError("no APIFY_TOKEN")
+    payload = {
+        "startUrls": [{"url": u} for u, _, _ in APIFY_TARGETS],
+        "maxItems": APIFY_MAX_ITEMS,
+        "countryCode": "US",
+    }
+    url = ("https://api.apify.com/v2/acts/%s/run-sync-get-dataset-items"
+           "?token=%s&timeout=180&maxTotalChargeUsd=%s" % (APIFY_ACTOR, APIFY_TOKEN, APIFY_MAX_USD))
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={**UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=240) as r:
+        items = json.loads(r.read().decode("utf-8", "replace"))
+    if isinstance(items, dict):
+        items = items.get("items") or []
+    n = 0
+    for it in items:
+        title = it.get("title") or it.get("name") or ""
+        loc = it.get("location") or ""
+        city = loc.split(",")[0].strip() if loc else "Facebook Marketplace"
+        link = it.get("url") or it.get("link") or ""
+        price = money(it.get("price"))
+        if not title:
+            continue
+        add("fb_marketplace", title, city, "LA" if "LA" in loc else "", "",
+            it.get("sellerName") or it.get("seller") or "", price, "",
+            "Facebook Marketplace", link)
+        n += 1
+    return n
+
 run_source("Baton Rouge adjudicated", baton_rouge)
 run_source("New Orleans sheriff sale", new_orleans)
 run_source("Norfolk delinquent tax", norfolk)
 run_source("Chicago violations", chicago)
+if APIFY_TOKEN:
+    run_source("Facebook Marketplace (Apify free credit)", apify_facebook)
+else:
+    stats.append(("Facebook Marketplace (Apify)", "SKIPPED: no APIFY_TOKEN secret", 0))
 
 # de-duplicate on address+signal, keep best score
 best = {}
@@ -188,7 +300,8 @@ lines.append("")
 lines.append("Aake %d property kandu. HOT %d, WARM %d." % (len(rows), hot, warm))
 lines.append("")
 for name, st, n in stats:
-    lines.append("%s: %s (%d rows)" % (name, "work aayi" if st == "OK" else st, n))
+    tag = "work aayi" if st == "OK" else st
+    lines.append("%s: %s (%d rows)" % (name, tag, n))
 lines.append("")
 if hot:
     lines.append("Ithil ninnu first 3 HOT:")

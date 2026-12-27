@@ -13,26 +13,51 @@ jobs:
         env:
           SYNC_URL: ${{ secrets.SYNC_URL }}
         run: |
+          set -u
           offset=0
-          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
-            code=$(curl -sS -o out.json -w '%{http_code}' "${SYNC_URL}&limit=20&offset=${offset}")
-            echo "page offset=${offset} HTTP ${code}"
-            cat out.json
+          ok_pages=0
+          bad_pages=0
+          for i in $(seq 1 30); do
+            code=000
+            for attempt in 1 2 3; do
+              code=$(curl -sS -o out.json -w '%{http_code}' "${SYNC_URL}&limit=20&offset=${offset}") || code=000
+              echo "page offset=${offset} attempt ${attempt} HTTP ${code}"
+              if [ "$code" = "200" ]; then break; fi
+              sleep 10
+            done
+            cat out.json 2>/dev/null || true
             echo
-            test "$code" = "200"
-            offset=$(python3 -c "import json;d=json.load(open('out.json'));v=d.get('nextOffset');print('' if v is None else v)")
-            if [ -z "$offset" ]; then
+            if [ "$code" = "200" ]; then
+              ok_pages=$((ok_pages+1))
+            else
+              # a source site being down must not fail the whole nightly run
+              bad_pages=$((bad_pages+1))
+              echo "::warning::page offset=${offset} failed after 3 tries (HTTP ${code}); skipping"
+            fi
+            next=$(python3 -c "import json;d=json.load(open('out.json'));v=d.get('nextOffset');print('' if v is None else v)" 2>/dev/null || echo '')
+            if [ -z "$next" ] || [ "$next" = "$offset" ]; then
               echo "all pages done"
               break
             fi
+            offset="$next"
           done
+          echo "pages ok=${ok_pages} failed=${bad_pages}"
+          if [ "$ok_pages" = "0" ]; then
+            echo "::error::no page could be synced"
+            exit 1
+          fi
 
       - name: Pull new Google Form applications
         env:
           FORMS_URL: ${{ secrets.FORMS_URL }}
         run: |
-          code=$(curl -sS -o forms.json -w '%{http_code}' "${FORMS_URL}")
-          echo "form sync HTTP ${code}"
-          cat forms.json
+          code=000
+          for attempt in 1 2 3; do
+            code=$(curl -sS -o forms.json -w '%{http_code}' "${FORMS_URL}") || code=000
+            echo "form sync attempt ${attempt} HTTP ${code}"
+            if [ "$code" = "200" ]; then break; fi
+            sleep 10
+          done
+          cat forms.json 2>/dev/null || true
           echo
           test "$code" = "200"

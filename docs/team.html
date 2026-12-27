@@ -532,6 +532,16 @@ async function addStaff(){
   btn.disabled = false; btn.textContent = 'Add staff';
 }
 
+function fmtPhone(raw){
+  const d = String(raw || '').replace(/[^0-9]/g, '');
+  if (!d) return '';
+  if (d.length === 12 && d.startsWith('91')) return '+91 ' + d.slice(2, 7) + ' ' + d.slice(7);
+  if (d.length === 11 && d.startsWith('0')) return d.slice(0, 5) + ' ' + d.slice(5);
+  if (d.length === 10) return d.slice(0, 5) + ' ' + d.slice(5);
+  return String(raw).trim();
+}
+function telHref(raw){ return 'tel:' + String(raw || '').replace(/[^+0-9]/g, ''); }
+
 function leadPhone(d){
   try{ const a = JSON.parse(d.phonesJson || '[]'); return a.length ? a[0].number : ''; }catch(e){ return ''; }
 }
@@ -551,6 +561,7 @@ function leadCard(d){
         <b style="font-size:15.5px">${esc(d.address)}</b>
         <div class="muted">${esc(d.city)}, ${esc(d.state)} &middot; ${esc(d.signal)} &middot; ${esc(d.source === 'osm_business' ? 'business list' : 'public record')}</div>
         ${d.owner ? `<div class="muted">Owner: ${esc(d.owner)}</div>` : ''}
+        <div class="muted">${ph ? `Phone: <a href="${telHref(ph)}" style="color:var(--yellow);text-decoration:none">${esc(fmtPhone(ph))}</a>` : 'Phone: no number on file'}</div>
       </div>
       <span class="pill ${(d.status || 'new') === 'converted' ? '' : 'grey'}">${(d.status || 'new') === 'converted' ? 'SOLD ' + money(d.convertedValue) : esc((d.status || 'new').replace('_',' '))}</span>
     </div>
@@ -586,6 +597,26 @@ const CAND_ROLE_LABEL = {
   'cybersecurity':'Cybersecurity','hr-executive':'HR Executive','meeting-expert':'Meeting Expert',
   'ai-video-expert':'AI Video Expert','social-media':'Social Media Expert'
 };
+const STAGES = ['new', 'task_sent', 'task_done', 'call_booked', 'working', 'hired'];
+const STAGE_LABEL = {new:'applied', task_sent:'task sent', task_done:'task done', call_booked:'call booked', working:'working', hired:'hired', rejected:'rejected'};
+function nextStage(st){
+  if (st === 'rejected') return '';
+  const i = STAGES.indexOf(st);
+  if (i < 0) return 'task_sent';
+  return i < STAGES.length - 1 ? STAGES[i + 1] : '';
+}
+function prevStage(st){
+  if (st === 'rejected') return 'new';
+  const i = STAGES.indexOf(st);
+  return i > 0 ? STAGES[i - 1] : '';
+}
+function stageLog(c){
+  return String(c.note || '').split(';').map(x => x.trim()).filter(Boolean).map(x => {
+    const p = x.split('|');
+    return {stage: p[0] || '', who: p[1] || '', at: p[2] || '', why: p[3] || ''};
+  });
+}
+
 let candCache = [];
 
 function candAnswers(c){
@@ -625,28 +656,40 @@ async function renderCandidates(){
     const a = candAnswers(c);
     const score = typeof a.score === 'number' ? a.score : 0;
     const st = c.status || 'new';
-    const pill = st === 'hired' ? 'hired' : st === 'rejected' ? 'rejected' : 'new';
+    const pill = STAGE_LABEL[st] || 'applied';
+    const last = stageLog(c).slice(-1)[0];
     return `<div style="border-top:1px solid rgba(255,255,255,.07);padding:11px 0">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
         <div style="flex:1">
           <b>${esc(c.name)}</b>
-          <div class="muted">${esc(CAND_ROLE_LABEL[c.jobId] || c.jobId || 'role not set')} · ${esc(a.city || '')}</div>
+          <div class="muted">${esc(CAND_ROLE_LABEL[c.jobId] || c.jobId || 'role not set')} · ${esc(a.city || '')} · ${esc(c.source === 'google_form' ? 'Google Form' : 'apply page')}</div>
           <div class="muted" style="margin-top:3px">${esc(a.reason || 'no reason recorded')}</div>
+          <div class="muted">${c.phone ? `Phone: <a href="${telHref(c.phone)}" style="color:var(--yellow);text-decoration:none">${esc(fmtPhone(c.phone))}</a>` : 'Phone: no number'}</div>
         </div>
         <span class="pill ${st === 'new' ? 'grey' : ''}">${esc(pill)} · ${score}</span>
       </div>
       <div class="row" style="margin-top:7px">
         <a href="tel:${esc(String(c.phone || '').replace(/[^+0-9]/g, ''))}" style="text-decoration:none"><button style="padding:8px 11px">Call</button></a>
         <a href="mailto:${esc(c.email || '')}" style="text-decoration:none"><button style="padding:8px 11px">Mail</button></a>
-        <button class="primary" data-hire="${esc(c.$id)}" style="padding:8px 11px">Hire</button>
-        <button class="ghost" data-reject="${esc(c.$id)}" style="padding:8px 11px">Reject</button>
+        ${nextStage(st) ? `<button class="primary" data-next="${esc(c.$id)}" style="padding:8px 11px">${nextStage(st) === 'hired' ? 'Hire' : 'Move to ' + STAGE_LABEL[nextStage(st)]}</button>` : ''}
+        ${prevStage(st) ? `<button data-back="${esc(c.$id)}" style="padding:8px 11px">Back to ${STAGE_LABEL[prevStage(st)]}</button>` : ''}
+        ${st !== 'rejected' ? `<button class="ghost" data-reject="${esc(c.$id)}" style="padding:8px 11px">Reject</button>` : ''}
       </div>
+      ${last ? `<div class="muted" style="margin-top:4px">${esc(STAGE_LABEL[last.stage] || last.stage)} · ${esc(last.who)} · ${esc(last.at)}${last.why ? ' · ' + esc(last.why) : ''}</div>` : ''}
       ${a.why ? `<div class="muted" style="margin-top:6px">"${esc(a.why)}"</div>` : ''}
-      ${c.note ? `<div class="muted" style="margin-top:4px">note: ${esc(c.note)}</div>` : ''}
     </div>`;
   }).join('');
 
-  box.querySelectorAll('[data-hire]').forEach(b => { b.onclick = () => hireCandidate(b.dataset.hire, b); });
+  box.querySelectorAll('[data-next]').forEach(b => { b.onclick = () => {
+    const id = b.dataset.next, c = candCache.find(x => x.$id === id); if (!c) return;
+    const to = nextStage(c.status || 'new');
+    if (to === 'hired') return hireCandidate(id, b);
+    decideCandidate(id, to, b);
+  }; });
+  box.querySelectorAll('[data-back]').forEach(b => { b.onclick = () => {
+    const id = b.dataset.back, c = candCache.find(x => x.$id === id); if (!c) return;
+    decideCandidate(id, prevStage(c.status || 'new'), b);
+  }; });
   box.querySelectorAll('[data-reject]').forEach(b => { b.onclick = () => decideCandidate(b.dataset.reject, 'rejected', b); });
 }
 
@@ -659,14 +702,19 @@ function staffRoleFor(jobId){
 async function hireCandidate(id, btn){
   const c = candCache.find(x => x.$id === id);
   if (!c) return;
+  let email = String(c.email || '').trim();
+  if (!email){
+    email = (prompt('Their email for the sign-in code (the form did not collect one):', '') || '').trim().toLowerCase();
+    if (!email) return;
+  }
   btn.disabled = true; btn.textContent = 'Hiring…';
   try{
     const jwt = (await account.createJWT()).jwt;
     const r = await fetch('/api/staff', {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({name: c.name, email: c.email, staffRole: staffRoleFor(c.jobId), jwt})});
+      body: JSON.stringify({name: c.name, email, staffRole: staffRoleFor(c.jobId), jwt})});
     const j = await r.json();
     if (!j.ok){ alert(j.error || 'Could not hire'); btn.disabled = false; btn.textContent = 'Hire'; return; }
-    await decideCandidate(id, 'hired', null, 'hired as ' + staffRoleFor(c.jobId) + ' · ' + (j.email || c.email));
+    await decideCandidate(id, 'hired', null, 'hired as ' + staffRoleFor(c.jobId) + ' · ' + (j.email || email));
     alert('Hired ' + c.name + '. Their sign-in is ' + c.email + ' with an email code, and they are in the staff list.');
     renderOwner();
   }catch(e){ alert('Could not hire: ' + e.message); btn.disabled = false; btn.textContent = 'Hire'; }
@@ -677,7 +725,7 @@ async function decideCandidate(id, status, btn, note){
   try{
     const jwt = (await account.createJWT()).jwt;
     const r = await fetch('/api/candidate', {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({candidateId: id, status, note: note || ('owner marked ' + status), jwt})});
+      body: JSON.stringify({candidateId: id, status, note: note || '', jwt})});
     const j = await r.json();
     if (!j.ok) alert(j.error || 'Could not save');
     renderCandidates();

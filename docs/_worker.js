@@ -118,9 +118,71 @@ async function assign(request, env){
   return json({ok:true, leadId: body.leadId, assigneeId: who, permissions: row['$permissions']});
 }
 
+
+// Owner-only staff admin: create a staff user + profile, or remove one.
+// Server-side because creating a user needs the API key, and because a staff
+// session must never be able to call this.
+async function staff(request, env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
+  const body = await request.json().catch(() => null);
+  if (!body || !body.jwt) return json({ok:false, error:'jwt is required'}, 400);
+
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+
+  const acct = await fetch(ENDPOINT + '/account', {headers: {'X-Appwrite-Project': PROJECT, 'X-Appwrite-JWT': body.jwt}});
+  if (!acct.ok) return json({ok:false, error:'caller session not valid'}, 401);
+  const caller = await acct.json();
+
+  const prof = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + caller.$id, {headers});
+  if (!prof.ok) return json({ok:false, error:'caller has no profile'}, 403);
+  if ((await prof.json()).role !== 'owner') return json({ok:false, error:'only the owner can manage staff'}, 403);
+
+  if (request.method === 'DELETE'){
+    if (!body.userId) return json({ok:false, error:'userId is required'}, 400);
+    if (body.userId === caller.$id) return json({ok:false, error:'that is your own account'}, 400);
+    await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + body.userId, {method:'DELETE', headers});
+    const d = await fetch(ENDPOINT + '/users/' + body.userId, {method:'DELETE', headers});
+    return json({ok: d.ok || d.status === 404, userId: body.userId, removed: true});
+  }
+
+  const name = String(body.name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const staffRole = String(body.staffRole || 'caller').trim();
+  if (!name || !email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ok:false, error:'name and a valid email are required'}, 400);
+  if (!['caller', 'listing', 'full'].includes(staffRole)) return json({ok:false, error:'staff type must be caller, listing or full'}, 400);
+
+  const u = await fetch(ENDPOINT + '/users', {method:'POST', headers, body: JSON.stringify({userId: 'unique()', email, name})});
+  const ut = await u.text();
+  if (!u.ok){
+    if (u.status === 409) return json({ok:false, error:'A user with that email already exists.'}, 409);
+    return json({ok:false, error:'Could not create the sign-in account: ' + u.status + ' ' + ut.slice(0,200)}, 502);
+  }
+  const user = JSON.parse(ut);
+  const referralCode = 'PURAM-' + Math.random().toString(36).slice(2, 7).toUpperCase();
+
+  const row = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows', {method:'POST', headers, body: JSON.stringify({
+    rowId: user.$id,
+    data: {userId: user.$id, name, email, role: 'staff', staffRole, active: true, referralCode, referredBy: '', referralSince: 0, teamLeadOf: [], createdAt: Date.now()},
+    permissions: ['read("user:' + user.$id + '")', 'read("user:' + OWNER + '")', 'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")']
+  })});
+  if (!row.ok){
+    const rt = await row.text();
+    await fetch(ENDPOINT + '/users/' + user.$id, {method:'DELETE', headers});
+    return json({ok:false, error:'Sign-in account made but the profile failed: ' + row.status + ' ' + rt.slice(0,200)}, 502);
+  }
+
+  return json({ok:true, userId: user.$id, email, name, staffRole, referralCode});
+}
+
 export default {
   async fetch(request, env){
     const url = new URL(request.url);
+    if (url.pathname === '/api/staff'){
+      if (request.method !== 'POST' && request.method !== 'DELETE') return json({ok:false, error:'use POST or DELETE'}, 405);
+      try{ return await staff(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
     if (url.pathname === '/api/assign'){
       if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
       try{ return await assign(request, env); }

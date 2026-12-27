@@ -225,6 +225,23 @@ async function renderOwner(){
       <div class="muted" style="margin-top:10px">${totalAssigned} leads assigned \u00b7 ${totalSold} marked sold \u00b7 ${money(totalValue)} recorded.</div>
     </div>
     <div class="card">
+      <h2>Add staff</h2>
+      <div class="row" style="gap:8px">
+        <input id="nsName" placeholder="Name" style="flex:1;min-width:140px">
+        <input id="nsEmail" placeholder="Email" inputmode="email" style="flex:1;min-width:180px">
+      </div>
+      <div class="row" style="gap:8px">
+        <select id="nsRole" style="flex:1;padding:11px;border-radius:12px;background:var(--bg2);color:var(--text);border:1px solid var(--line)">
+          <option value="caller">Caller - phones leads</option>
+          <option value="listing">Listing - posts and sources</option>
+          <option value="full">Full - both</option>
+        </select>
+        <button class="primary" id="nsAdd">Add staff</button>
+      </div>
+      <div class="muted" id="nsMsg" style="margin-top:8px">They sign in at this same page with their email and a one-time code. No password to set or share.</div>
+      <div id="nsList" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
       <h2>Payout queue</h2>
       <table><tr><th>Staff</th><th>Sold</th><th>Sales</th><th>Slab</th><th>Owed</th></tr>${queueRows}</table>
       <div class="muted" style="margin-top:10px">Owed this month: <b style="color:var(--yellow)">${money(totalCommission)}</b>. Slab is the tier their number of sales this month falls in, from the table below.</div>
@@ -258,6 +275,8 @@ async function renderOwner(){
   el('out').onclick = signOut;
   el('sync').onclick = syncLeads;
   el('harden').onclick = hardenPerms;
+  el('nsAdd').onclick = addStaff;
+  renderStaffList(staff);
   loadAssignable(staff);
 }
 
@@ -430,6 +449,57 @@ async function loadAssignable(staff){
       }catch(e){ btn.disabled = false; btn.textContent = 'Mark sold'; hint.textContent = 'Failed: ' + e.message; }
     };
   });
+}
+
+function renderStaffList(staff){
+  const box = el('nsList');
+  if (!box) return;
+  const team = (staff || []).filter(p => p.role === 'staff');
+  if (!team.length){ box.innerHTML = '<div class="muted">No staff yet.</div>'; return; }
+  box.innerHTML = team.map(p => `<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid rgba(255,255,255,.07);padding:9px 0">
+      <div><b>${esc(p.name || p.email)}</b><div class="muted">${esc(p.email || '')} \u00b7 ${esc(p.staffRole || 'staff')} \u00b7 ${esc(p.referralCode || '')}</div></div>
+      <button class="ghost" data-remove="${esc(p.$id)}">Remove</button>
+    </div>`).join('');
+  box.querySelectorAll('[data-remove]').forEach(b => {
+    b.onclick = async () => {
+      if (b.dataset.armed !== '1'){
+        b.dataset.armed = '1'; b.textContent = 'Confirm remove';
+        setTimeout(() => { if (b.dataset.armed === '1'){ b.dataset.armed = ''; b.textContent = 'Remove'; } }, 5000);
+        return;
+      }
+      b.disabled = true; b.textContent = 'Removing\u2026';
+      try{
+        const jwt = (await account.createJWT()).jwt;
+        const r = await fetch('/api/staff', {method:'DELETE', headers:{'content-type':'application/json'}, body: JSON.stringify({userId: b.dataset.remove, jwt})});
+        const j = await r.json();
+        el('nsMsg').textContent = j.ok ? 'Removed.' : ('Could not remove: ' + (j.error || r.status));
+        if (j.ok) renderOwner();
+      }catch(e){ el('nsMsg').textContent = 'Could not remove: ' + e.message; b.disabled = false; b.textContent = 'Remove'; }
+    };
+  });
+}
+
+async function addStaff(){
+  const btn = el('nsAdd'), msg = el('nsMsg');
+  const name = (el('nsName').value || '').trim();
+  const email = (el('nsEmail').value || '').trim();
+  const staffRole = el('nsRole').value;
+  if (!name || !email){ msg.className = 'err'; msg.textContent = 'Name and email are both needed.'; return; }
+  btn.disabled = true; btn.textContent = 'Adding\u2026';
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/staff', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({name, email, staffRole, jwt})});
+    const j = await r.json();
+    if (j.ok){
+      msg.className = 'ok';
+      msg.textContent = 'Added ' + j.name + ' as ' + j.staffRole + ' (' + j.email + '). They sign in here with that email and a code. Referral code ' + j.referralCode + '.';
+      el('nsName').value = ''; el('nsEmail').value = '';
+      renderOwner();
+    } else {
+      msg.className = 'err'; msg.textContent = j.error || ('Failed: ' + r.status);
+    }
+  }catch(e){ msg.className = 'err'; msg.textContent = 'Failed: ' + e.message; }
+  btn.disabled = false; btn.textContent = 'Add staff';
 }
 
 function renderStaff(){

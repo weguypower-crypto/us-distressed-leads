@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b12">
+<title>Puram · Team</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root{--bg:#0b0b12;--bg2:#12121c;--card:#161623;--line:#2a2a3d;--red:#ff3b5c;--yellow:#ffd23f;--text:#f4f4f8;--dim:#a8a8bd}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(900px 420px at 12% -8%,rgba(255,59,92,.28),transparent 60%),radial-gradient(700px 380px at 92% 0%,rgba(255,210,63,.2),transparent 60%),var(--bg);
+    color:var(--text);font:16px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Malayalam",Arial,sans-serif;min-height:100vh}
+  .wrap{max-width:640px;margin:0 auto;padding:18px 16px 90px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+  h1{font-size:19px;margin:0;display:flex;align-items:center;gap:8px}
+  h1 img{width:24px;height:24px;border-radius:6px}
+  a.back{color:var(--dim);font-size:13px;text-decoration:none}
+  .card{background:linear-gradient(180deg,var(--card),var(--bg2));border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px}
+  h2{font-size:15px;margin:0 0 10px;letter-spacing:.3px}
+  .muted{color:var(--dim);font-size:13px}
+  input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--bg2);color:var(--text);font-size:15px;margin-bottom:10px}
+  button{border:1px solid var(--line);background:rgba(255,255,255,.06);color:var(--text);padding:11px 14px;border-radius:12px;font-size:14px;font-weight:700;cursor:pointer}
+  button.primary{background:linear-gradient(135deg,var(--yellow),#ffb03a);color:#221a00;border-color:transparent}
+  button.ghost{background:transparent}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .pill{display:inline-block;font-size:11.5px;padding:4px 9px;border-radius:999px;background:rgba(255,210,63,.14);border:1px solid rgba(255,210,63,.4);color:var(--yellow);font-weight:700}
+  .pill.grey{background:rgba(255,255,255,.06);border-color:var(--line);color:var(--dim)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid rgba(255,255,255,.07)}
+  th{color:var(--dim);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.5px}
+  .foot{position:fixed;left:0;right:0;bottom:0;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(11,11,18,.94);border-top:1px solid var(--line);font-size:11.5px;color:var(--dim);text-align:center}
+  .err{color:#ffb3c0;font-size:13px;margin-top:8px}
+  .ok{color:#9dffc4;font-size:13px;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><img src="puram-logo.svg" alt="">Puram <span class="muted" style="font-weight:400">· team</span></h1>
+    <a class="back" href="./">← leads</a>
+  </header>
+
+  <div id="app"><div class="card"><div class="muted">Loading…</div></div></div>
+</div>
+<div class="foot">Puram · public records only · <span style="opacity:.75">Business data © OpenStreetMap contributors, ODbL</span></div>
+
+<script type="module">
+const ENDPOINT = 'https://nyc.cloud.appwrite.io/v1';
+const PROJECT = '6b3098ee0034940b827e';
+const DB = 'leads';
+
+let sdk = null, account = null, db = null, session = null, me = null, profile = null, settings = null;
+
+async function loadSdk(){
+  const mod = await import('https://cdn.jsdelivr.net/npm/appwrite@17/+esm');
+  sdk = mod;
+  const client = new mod.Client().setEndpoint(ENDPOINT).setProject(PROJECT);
+  account = new mod.Account(client);
+  db = new mod.Databases(client);
+}
+
+const el = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function renderSignIn(msg){
+  el('app').innerHTML = `
+    <div class="card">
+      <h2>Sign in</h2>
+      <div class="muted">No password. We email you a 6-digit code.</div>
+      <div style="height:10px"></div>
+      <input id="email" type="email" inputmode="email" placeholder="you@example.com" autocomplete="email">
+      <div class="row"><button class="primary" id="send">Email me a code</button></div>
+      ${msg ? `<div class="err">${esc(msg)}</div>` : ''}
+    </div>`;
+  el('send').onclick = sendCode;
+}
+
+async function sendCode(){
+  const email = (el('email').value || '').trim();
+  if (!email.includes('@')) return renderSignIn('That email does not look right.');
+  try{
+    const token = await account.createEmailToken(sdk.ID.unique(), email);
+    renderCode(token.userId, email);
+  }catch(e){ renderSignIn(e.message || 'Could not send the code.'); }
+}
+
+function renderCode(userId, email, msg){
+  el('app').innerHTML = `
+    <div class="card">
+      <h2>Enter the code</h2>
+      <div class="muted">Sent to ${esc(email)}. It expires in a few minutes.</div>
+      <div style="height:10px"></div>
+      <input id="code" type="text" inputmode="numeric" placeholder="123456" autocomplete="one-time-code">
+      <div class="row"><button class="primary" id="verify">Sign in</button><button class="ghost" id="back">Use another email</button></div>
+      ${msg ? `<div class="err">${esc(msg)}</div>` : ''}
+    </div>`;
+  el('verify').onclick = async () => {
+    try{
+      await account.createSession(userId, (el('code').value || '').trim());
+      await boot();
+    }catch(e){ renderCode(userId, email, e.message || 'That code did not work.'); }
+  };
+  el('back').onclick = () => renderSignIn();
+}
+
+async function boot(){
+  try{ await loadSdk(); }catch(e){ el('app').innerHTML = `<div class="card"><div class="err">Could not load the Appwrite SDK: ${esc(e.message)}</div></div>`; return; }
+  try{ session = await account.get(); }catch(e){ session = null; }
+  if (!session) return renderSignIn();
+
+  me = session;
+  try{ profile = await db.getDocument(DB, 'profiles', me.$id); }catch(e){ profile = null; }
+  try{ settings = await db.getDocument(DB, 'settings', 'app'); }catch(e){ settings = null; }
+
+  if (!profile || (profile.role !== 'owner' && profile.role !== 'staff')) return renderPending();
+  if (profile.role === 'owner') return renderOwner();
+  return renderStaff();
+}
+
+function renderPending(){
+  el('app').innerHTML = `
+    <div class="card">
+      <h2>Signed in as ${esc(me.email)}</h2>
+      <div class="muted">Your account exists but no role is set yet. Ask Abhijith to add you to the team.</div>
+      <div style="height:12px"></div>
+      <div class="row"><button class="ghost" id="out">Sign out</button></div>
+    </div>`;
+  el('out').onclick = signOut;
+}
+
+function slabTable(){
+  if (!settings || !settings.slabsJson) return '<div class="muted">No slab configured yet.</div>';
+  let slabs = [];
+  try{ slabs = JSON.parse(settings.slabsJson); }catch(e){ return '<div class="muted">Slab config unreadable.</div>'; }
+  return `<table><tr><th>Sales in month</th><th>Rate</th></tr>
+    ${slabs.map(s => `<tr><td>${s.min}–${s.max === null ? '∞' : s.max}</td><td>${s.pct}%</td></tr>`).join('')}
+  </table>`;
+}
+
+async function renderOwner(){
+  let staff = [];
+  try{
+    const res = await db.listDocuments(DB, 'profiles', [sdk.Query.limit(50)]);
+    staff = res.documents || [];
+  }catch(e){ staff = []; }
+  const rows = staff.map(p => `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${esc(p.role || '')}</td><td>${esc(p.staffRole || '')}</td><td>${p.active ? 'active' : 'paused'}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">No profiles yet.</td></tr>';
+  el('app').innerHTML = `
+    <div class="card">
+      <h2>Owner · ${esc(me.email)}</h2>
+      <div class="row"><span class="pill">owner</span><span class="pill grey">${esc(settings && settings.currency || 'INR')}</span></div>
+      <div style="height:12px"></div>
+      <div class="row"><button class="ghost" id="out">Sign out</button></div>
+    </div>
+    <div class="card">
+      <h2>Team</h2>
+      <table><tr><th>Name</th><th>Role</th><th>Staff type</th><th>State</th></tr>${rows}</table>
+      <div class="muted" style="margin-top:10px">Adding staff, assigning leads and the payout queue land once the leads are synced into the database.</div>
+    </div>
+    <div class="card">
+      <h2>Commission slabs</h2>
+      ${slabTable()}
+      <div class="muted" style="margin-top:10px">Editable from settings once the settings screen is built.</div>
+    </div>
+    <div class="card">
+      <h2>Payments</h2>
+      <div class="muted">UPI on file: ${settings && settings.upiId ? esc(settings.upiId) : '—'}
+        ${settings && settings.upiConfirmed ? '<span class="pill">confirmed</span>' : '<span class="pill grey">needs his confirmation</span>'}</div>
+    </div>`;
+  el('out').onclick = signOut;
+}
+
+function renderStaff(){
+  el('app').innerHTML = `
+    <div class="card">
+      <h2>${esc(profile.name || me.email)}</h2>
+      <div class="row"><span class="pill">${esc(profile.staffRole || 'staff')}</span><span class="pill grey">${profile.active ? 'active' : 'paused'}</span></div>
+      <div style="height:12px"></div>
+      <div class="muted">Your referral code: <b style="color:var(--yellow)">${esc(profile.referralCode || '—')}</b></div>
+      <div style="height:12px"></div>
+      <div class="row"><button class="ghost" id="out">Sign out</button></div>
+    </div>
+    <div class="card">
+      <h2>What your next sale is worth</h2>
+      ${slabTable()}
+    </div>
+    <div class="card">
+      <h2>Assigned leads</h2>
+      <div class="muted">None assigned yet. Your leads will appear here, and only yours.</div>
+    </div>`;
+  el('out').onclick = signOut;
+}
+
+async function signOut(){
+  try{ await account.deleteSession('current'); }catch(e){}
+  session = null; profile = null;
+  renderSignIn('Signed out.');
+}
+
+boot();
+</script>
+</body>
+</html>

@@ -9,9 +9,20 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger the app sync
+      - name: Sync every page of leads into the app
         run: |
-          code=$(curl -sS -o out.json -w '%{http_code}' "${{ secrets.SYNC_URL }}")
-          echo "HTTP $code"
-          cat out.json
-          test "$code" = "200"
+          offset=0
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            code=$(curl -sS -o out.json -w '%{http_code}' "${SYNC_URL}&offset=${offset}")
+            echo "page offset=${offset} HTTP ${code}"
+            cat out.json
+            echo
+            test "$code" = "200"
+            offset=$(python3 -c "import json;d=json.load(open('out.json'));v=d.get('nextOffset');print('' if v is None else v)")
+            if [ -z "$offset" ]; then
+              echo "all pages done"
+              break
+            fi
+          done
+        env:
+          SYNC_URL: ${{ secrets.SYNC_URL }}

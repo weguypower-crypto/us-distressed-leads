@@ -12,8 +12,8 @@ jobs:
       - name: Sync every page of leads into the app
         run: |
           offset=0
-          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            code=$(curl -sS -o out.json -w '%{http_code}' "${SYNC_URL}&offset=${offset}")
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+            code=$(curl -sS -o out.json -w '%{http_code}' "${SYNC_URL}&limit=20&offset=${offset}")
             echo "page offset=${offset} HTTP ${code}"
             cat out.json
             echo

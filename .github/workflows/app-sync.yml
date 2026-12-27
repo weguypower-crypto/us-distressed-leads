@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Sync every page of leads into the app
+        env:
+          SYNC_URL: ${{ secrets.SYNC_URL }}
         run: |
           offset=0
           for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
@@ -24,16 +26,13 @@ jobs:
               break
             fi
           done
+
       - name: Pull new Google Form applications
+        env:
+          FORMS_URL: ${{ secrets.FORMS_URL }}
         run: |
           code=$(curl -sS -o forms.json -w '%{http_code}' "${FORMS_URL}")
           echo "form sync HTTP ${code}"
           cat forms.json
           echo
           test "$code" = "200"
-        env:
-          FORMS_URL: ${{ secrets.FORMS_URL }}
-      - name: Guard env
-        run: echo "sync url configured"
-        env:
-          SYNC_URL: ${{ secrets.SYNC_URL }}

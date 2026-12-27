@@ -222,14 +222,43 @@ async function renderOwner(){
     return `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${esc(p.role || '')}</td><td>${esc(p.staffRole || '')}</td><td>${p.active ? 'active' : 'paused'}</td><td>${s.assigned}</td><td>${s.sold ? money(s.value) : '\u2014'}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="muted">No profiles yet.</td></tr>';
 
-  let totalCommission = 0;
+  // Payments the owner already made. The payments table has only amount + reference,
+  // so who/method/date/note travel as JSON inside reference.
+  let payments = [];
+  try{
+    const pr = await (db._list || db.listDocuments).call(db, DB, 'payments', [sdk.Query.limit(200)]);
+    payments = pr.documents || pr.rows || [];
+  }catch(e){ payments = []; }
+  const monthKey = new Date().toISOString().slice(0, 7);
+  const paidBy = {}, payHistory = {};
+  payments.forEach(p => {
+    // reference is capped at 120 chars, so it carries: staffId|method|date|note
+    const parts = String(p.reference || '').split('|');
+    const meta = {staffId: parts[0] || '', method: parts[1] || '', date: parts[2] || '', note: parts[3] || ''};
+    const who = meta.staffId || '';
+    if (!who) return;
+    const amt = Number(p.amount || 0);
+    (payHistory[who] = payHistory[who] || []).push({amt, date: meta.date || '', method: meta.method || '', note: meta.note || ''});
+    if (String(meta.date || '').slice(0, 7) === monthKey) paidBy[who] = (paidBy[who] || 0) + amt;
+  });
+
+  let totalCommission = 0, totalOwed = 0;
   const queueRows = staff.filter(p => p.role === 'staff' || p.role === 'owner').map(p => {
     const s = stat[p.$id] || {sold:0,value:0};
     const pct = slabFor(s.sold); // slabs are tiers of sales COUNT in the month (1-3 / 4-9 / 10-19 / 20+)
     const commission = s.value * pct / 100;
+    const paid = paidBy[p.$id] || 0;
+    const owed = Math.max(0, commission - paid);
     totalCommission += commission;
-    return `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${s.sold}</td><td>${money(s.value)}</td><td>${pct}%</td><td><b>${money(commission)}</b></td></tr>`;
+    totalOwed += owed;
+    return `<tr><td>${esc(p.name || p.email || p.$id)}</td><td>${s.sold}</td><td>${money(s.value)}</td><td>${pct}%</td><td><b>${money(owed)}</b>${paid ? `<div class="muted" style="font-size:11px">${money(paid)} paid this month</div>` : ''}${owed > 0 ? `<div style="margin-top:6px"><button class="ghost" data-paid="${esc(p.$id)}" data-owed="${Math.round(owed)}" style="padding:5px 9px;font-size:12px">Mark as paid</button></div>` : ''}</td></tr>`;
   }).join('') || '<tr><td colspan="5" class="muted">No staff yet.</td></tr>';
+
+  const historyHtml = Object.keys(payHistory).map(id => {
+    const pr = staff.find(x => x.$id === id);
+    const nm = pr ? (pr.name || pr.email) : id;
+    return `<div class="muted" style="margin-top:4px">${esc(nm)}: ${payHistory[id].map(h => money(h.amt) + ' ' + esc(h.method || '') + ' ' + esc(h.date || '') + (h.note ? ' - ' + esc(h.note) : '')).join(' \u00b7 ')}</div>`;
+  }).join('');
 
   el('app').innerHTML = `
     <div class="card">
@@ -279,8 +308,9 @@ async function renderOwner(){
     <div class="card">
       <h2>Payout queue</h2>
       <table><tr><th>Staff</th><th>Sold</th><th>Sales</th><th>Slab</th><th>Owed</th></tr>${queueRows}</table>
-      <div class="muted" style="margin-top:10px">Owed this month: <b style="color:var(--yellow)">${money(totalCommission)}</b>. Slab is the tier their number of sales this month falls in, from the table below.</div>
-      <div class="muted" style="margin-top:6px">The app never moves money and has no payout button. You pay over UPI yourself; this is only the running total.</div>
+      <div class="muted" style="margin-top:10px">Still owed this month: <b style="color:var(--yellow)">${money(totalOwed)}</b> of ${money(totalCommission)} earned. Slab is the tier their number of sales this month falls in, from the table below.</div>
+      <div class="muted" style="margin-top:6px">The app never moves money. You pay over UPI yourself and tap Mark as paid to record it - that only writes down what you already sent.</div>
+      ${historyHtml ? `<div style="margin-top:10px"><b style="font-size:13px">Payments recorded</b>${historyHtml}</div>` : ''}
     </div>
     <div class="card">
       <h2>Leads in the database</h2>
@@ -312,6 +342,28 @@ async function renderOwner(){
       <div class="muted">UPI on file: ${settings && settings.upiId ? esc(settings.upiId) : '\u2014'}
         ${settings && settings.upiConfirmed ? '<span class="pill">confirmed</span>' : '<span class="pill grey">needs his confirmation</span>'}</div>
     </div>`;
+  el('app').querySelectorAll('[data-paid]').forEach(b => {
+    b.onclick = async () => {
+      if (b.dataset.armed !== '1'){
+        b.dataset.armed = '1'; b.textContent = 'Confirm paid';
+        setTimeout(() => { if (b.dataset.armed === '1'){ b.dataset.armed = ''; b.textContent = 'Mark as paid'; } }, 6000);
+        return;
+      }
+      const amt = Number(prompt('Amount you paid this person (INR):', b.dataset.owed || '0') || 0);
+      if (!amt || amt <= 0) return;
+      const method = (prompt('How did you pay - UPI, cash or bank?', 'UPI') || 'UPI').slice(0, 20);
+      const note = (prompt('Note (optional):', '') || '').slice(0, 80);
+      const who = staff.find(x => x.$id === b.dataset.paid);
+      const date = new Date().toISOString().slice(0, 10);
+      try{
+        await (db._create || db.createDocument).call(db, DB, 'payments', sdk.ID.unique(), {
+          amount: amt,
+          reference: [b.dataset.paid, method, date, note].join('|').slice(0, 118)
+        }, ownerPerms());
+        renderOwner();
+      }catch(e){ alert('Could not record the payment: ' + e.message); }
+    };
+  });
   el('out').onclick = signOut;
   el('sync').onclick = syncLeads;
   el('harden').onclick = hardenPerms;
@@ -869,7 +921,7 @@ function salesKit(){
       <div class="muted">"Who are you?" - Puram, a small team in Kerala. You can see our work on the site I send you.</div>
 
       <b style="display:block;margin-top:12px">How the customer pays</b>
-      <div class="muted">Money goes to Abhijith directly, never to you. UPI: <b>8848564359-xe34@ibl</b> (confirm with him before you share it).</div>
+      <div class="muted">Customers pay into this UPI account: <b>8848564359-xe34@ibl</b>. Money always goes there, never to you.</div>
       <div class="muted">When a sale closes, mark it sold with the amount on the lead card. Your commission is calculated from that.</div>
     </div>
   </details>`;

@@ -255,9 +255,131 @@ async function leadAction(request, env){
   return json({ok:true, leadId: row.$id, status: row.status, convertedValue: row.convertedValue, note: row.note, updatedAt: row.updatedAt});
 }
 
+
+// Scoring for the hiring campaign. The institution is a signal that adds a few
+// points; it never removes anyone. Nothing here rejects an applicant - the
+// owner decides, and the score is only a ranking aid with a visible reason.
+const ROLE_SKILLS = {
+  'sales-consultant': ['sales', 'commission', 'field', 'client', 'b2b', 'marketing', 'tamil', 'hindi', 'english'],
+  'app-promoter': ['promoter', 'marketing', 'social', 'sales', 'campus', 'whatsapp'],
+  'listing-expert': ['listing', 'marketplace', 'posting', 'content', 'seo'],
+  'vc-fundraising': ['fund', 'investor', 'fundrais', 'vc', 'pitch', 'finance', 'event'],
+  'attendance-executive': ['attendance', 'admin', 'excel', 'sheet', 'monitor', 'hr'],
+  'ai-tools-expert': ['ai', 'chatgpt', 'claude', 'gemini', 'grok', 'manus', 'automation', 'n8n', 'prompt', 'langchain', 'python'],
+  'cybersecurity': ['security', 'cyber', 'pentest', 'soc', 'grc', 'risk', 'python', 'network'],
+  'hr-executive': ['hr', 'recruit', 'hiring', 'interview', 'payroll', 'n8n'],
+  'meeting-expert': ['meet', 'zoom', 'team', 'manage', 'schedule'],
+  'ai-video-expert': ['video', 'edit', 'capcut', 'premiere', 'youtube', 'reels', 'content'],
+  'social-media': ['social', 'instagram', 'content', 'reels', 'posting', 'automation']
+};
+
+function scoreApplication(a){
+  const role = a.role || 'sales-consultant';
+  const keys = ROLE_SKILLS[role] || [];
+  const hay = ((a.experience || '') + ' ' + (a.why || '') + ' ' + (a.portfolio || '') + ' ' + (a.commitment || '')).toLowerCase();
+  const hits = keys.filter(k => hay.indexOf(k) >= 0);
+
+  const skills = Math.min(30, hits.length * 7);
+  let communication = 0;
+  const whyLen = (a.why || '').trim().length;
+  if (whyLen >= 40) communication += 8; else if (whyLen >= 12) communication += 4;
+  if (a.video) communication += 7;
+  if ((a.commitment || '').trim().length >= 3) communication += 5;
+
+  let portfolio = 0;
+  const link = (a.portfolio || '').trim();
+  if (link && /^https?:\/\//i.test(link)) portfolio = /github|behance|dribbble|notion|drive\.google|youtube|linkedin/i.test(link) ? 20 : 14;
+  else if (link) portfolio = 8;
+
+  const college = (a.college || '').trim();
+  const institution = (!college || /^none$/i.test(college)) ? 0 : (/\b(university|college|institute|iit|nit|calicut|kerala|anna|mg)\b/i.test(college) ? 15 : 10);
+
+  const expText = (a.experience || '').toLowerCase();
+  let experience = 3;
+  const yrs = expText.match(/(\d+)\s*(?:\+)?\s*(?:year|yr)/);
+  if (/fresher|no experience|none/.test(expText)) experience = 2;
+  else if (yrs) { const n = Number(yrs[1]); experience = n >= 3 ? 15 : n >= 1 ? 10 : 5; }
+  else if (expText.length > 3) experience = 7;
+
+  const total = Math.max(0, Math.min(100, Math.round(skills + communication + portfolio + institution + experience)));
+  const bits = [];
+  if (hits.length) bits.push('matches ' + hits.slice(0, 3).join(', '));
+  else bits.push('no clear skill match in what they wrote');
+  bits.push(yrs ? yrs[1] + ' yrs stated' : (/fresher/.test(expText) ? 'fresher' : 'experience not stated'));
+  if (portfolio >= 14) bits.push('portfolio link');
+  if (a.video) bits.push('video intro');
+  if (institution > 0) bits.push('college named');
+  const band = total >= 70 ? 'strong' : total >= 45 ? 'maybe' : 'thin';
+  return {score: total, band, reason: band + ': ' + bits.join(' · '), parts: {skills, communication, portfolio, institution, experience}};
+}
+
+async function applyForJob(request, env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
+  const b = await request.json().catch(() => null);
+  if (!b) return json({ok:false, error:'bad request'}, 400);
+  if (b.trap) return json({ok:true, skipped:true});
+
+  const name = String(b.name || '').trim().slice(0, 80);
+  const email = String(b.email || '').trim().toLowerCase().slice(0, 120);
+  const phone = String(b.phone || '').trim().slice(0, 20);
+  const city = String(b.city || '').trim().slice(0, 60);
+  if (!name || !email || !phone || !city) return json({ok:false, error:'name, email, WhatsApp and city are needed'}, 400);
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ok:false, error:'that email does not look right'}, 400);
+
+  const answers = {
+    role: String(b.role || '').slice(0, 40), city, portfolio: String(b.portfolio || '').slice(0, 200),
+    college: String(b.college || '').slice(0, 120), experience: String(b.experience || '').slice(0, 80),
+    commitment: String(b.commitment || '').slice(0, 60), video: String(b.video || '').slice(0, 200),
+    why: String(b.why || '').slice(0, 400)
+  };
+  const sc = scoreApplication(answers);
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+
+  const row = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows', {method:'POST', headers, body: JSON.stringify({
+    rowId: 'unique()',
+    data: {
+      name, email, phone, jobId: answers.role, source: 'apply_page',
+      answersJson: JSON.stringify(Object.assign({}, answers, {score: sc.score, band: sc.band, reason: sc.reason, parts: sc.parts})),
+      spamScore: 0, status: 'new', note: '', createdAt: Date.now()
+    },
+    permissions: ['read("user:' + OWNER + '")', 'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")']
+  })});
+  if (!row.ok) return json({ok:false, error:'could not save: ' + row.status + ' ' + (await row.text()).slice(0,160)}, 502);
+  return json({ok:true});
+}
+
+async function candidateDecision(request, env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
+  const b = await request.json().catch(() => null);
+  if (!b || !b.jwt || !b.candidateId || !b.status) return json({ok:false, error:'jwt, candidateId and status are required'}, 400);
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+  const acct = await fetch(ENDPOINT + '/account', {headers: {'X-Appwrite-Project': PROJECT, 'X-Appwrite-JWT': b.jwt}});
+  if (!acct.ok) return json({ok:false, error:'session not valid'}, 401);
+  const caller = await acct.json();
+  const prof = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + caller.$id, {headers});
+  if (!prof.ok || (await prof.json()).role !== 'owner') return json({ok:false, error:'only the owner decides on candidates'}, 403);
+  const allowed = ['new', 'shortlisted', 'hired', 'rejected'];
+  if (!allowed.includes(b.status)) return json({ok:false, error:'status must be one of ' + allowed.join(', ')}, 400);
+  const r = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows/' + b.candidateId, {method:'PATCH', headers, body: JSON.stringify({data: {status: b.status, note: String(b.note || '').slice(0,300)}})});
+  if (!r.ok) return json({ok:false, error:'save failed ' + r.status + ' ' + (await r.text()).slice(0,160)}, 502);
+  return json({ok:true, candidateId: b.candidateId, status: b.status});
+}
+
 export default {
   async fetch(request, env){
     const url = new URL(request.url);
+    if (url.pathname === '/api/apply'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await applyForJob(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
+    if (url.pathname === '/api/candidate'){
+      if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
+      try{ return await candidateDecision(request, env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
     if (url.pathname === '/api/lead'){
       if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
       try{ return await leadAction(request, env); }

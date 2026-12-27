@@ -40,7 +40,7 @@
 <div class="wrap">
   <header>
     <h1><img src="puram-logo.svg" alt="">Puram <span class="muted" style="font-weight:400">· team</span></h1>
-    <a class="back" href="./">← leads</a>
+    <a class="back" href="./apply.html">apply page</a> <a class="back" href="./">← leads</a>
   </header>
 
   <div id="app"><div class="card"><div class="muted">Loading…</div></div></div>
@@ -244,6 +244,22 @@ async function renderOwner(){
       <div id="nsList" style="margin-top:10px"></div>
     </div>
     <div class="card">
+      <h2>Applicants</h2>
+      <div class="row" style="gap:8px">
+        <select id="cRole" style="flex:1;padding:10px;border-radius:10px;background:var(--bg2);color:var(--text);border:1px solid var(--line)">
+          <option value="">Every role</option>
+        </select>
+        <select id="cBand" style="flex:1;padding:10px;border-radius:10px;background:var(--bg2);color:var(--text);border:1px solid var(--line)">
+          <option value="">Every score</option>
+          <option value="strong">Strong (70+)</option>
+          <option value="maybe">Maybe (45-69)</option>
+          <option value="thin">Thin (under 45)</option>
+        </select>
+      </div>
+      <div class="muted" style="margin-top:8px">Scored automatically from what they wrote. Nothing is rejected without your tap.</div>
+      <div id="candList" style="margin-top:10px"><div class="muted">Loading…</div></div>
+    </div>
+    <div class="card">
       <h2>Payout queue</h2>
       <table><tr><th>Staff</th><th>Sold</th><th>Sales</th><th>Slab</th><th>Owed</th></tr>${queueRows}</table>
       <div class="muted" style="margin-top:10px">Owed this month: <b style="color:var(--yellow)">${money(totalCommission)}</b>. Slab is the tier their number of sales this month falls in, from the table below.</div>
@@ -284,6 +300,7 @@ async function renderOwner(){
   el('harden').onclick = hardenPerms;
   el('nsAdd').onclick = addStaff;
   renderStaffList(staff);
+  renderCandidates();
   document.querySelectorAll('#srcChips [data-src]').forEach(b => {
     b.onclick = () => { leadSourceFilter = b.dataset.src; loadAssignable(staff); };
   });
@@ -561,6 +578,110 @@ async function staffLeadAction(leadId, payload){
   const jwt = (await account.createJWT()).jwt;
   const r = await fetch('/api/lead', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(Object.assign({leadId, jwt}, payload))});
   return await r.json().catch(() => ({ok:false, error:'bad response ' + r.status}));
+}
+
+const CAND_ROLE_LABEL = {
+  'sales-consultant':'Sales Consultant','app-promoter':'App Promoter','listing-expert':'Listing Expert',
+  'vc-fundraising':'VC Fund Collection','attendance-executive':'Attendance Executive','ai-tools-expert':'AI Tools Expert',
+  'cybersecurity':'Cybersecurity','hr-executive':'HR Executive','meeting-expert':'Meeting Expert',
+  'ai-video-expert':'AI Video Expert','social-media':'Social Media Expert'
+};
+let candCache = [];
+
+function candAnswers(c){
+  try{ return JSON.parse(c.answersJson || '{}'); }catch(e){ return {}; }
+}
+
+async function renderCandidates(){
+  const box = el('candList');
+  if (!box) return;
+  let rows = [];
+  try{
+    const r = await (db._list || db.listDocuments).call(db, DB, 'candidates', [sdk.Query.limit(100), sdk.Query.orderDesc('createdAt')]);
+    rows = r.documents || r.rows || [];
+  }catch(e){ box.innerHTML = '<div class="err">Could not read applicants: ' + esc(e.message) + '</div>'; return; }
+  candCache = rows;
+
+  const roleSel = el('cRole');
+  if (roleSel.options.length === 1){
+    const seen = {};
+    rows.forEach(c => { if (c.jobId) seen[c.jobId] = true; });
+    Object.keys(seen).forEach(k => { const o = document.createElement('option'); o.value = k; o.textContent = CAND_ROLE_LABEL[k] || k; roleSel.appendChild(o); });
+    roleSel.onchange = renderCandidates;
+    el('cBand').onchange = renderCandidates;
+  }
+
+  const role = roleSel.value, band = el('cBand').value;
+  const list = rows.filter(c => {
+    const a = candAnswers(c);
+    if (role && c.jobId !== role) return false;
+    if (band && a.band !== band) return false;
+    return true;
+  });
+  if (!rows.length){ box.innerHTML = '<div class="muted">No applicants yet. Share the apply page link and they land here scored.</div>'; return; }
+  if (!list.length){ box.innerHTML = '<div class="muted">No applicants match this filter.</div>'; return; }
+
+  box.innerHTML = list.map(c => {
+    const a = candAnswers(c);
+    const score = typeof a.score === 'number' ? a.score : 0;
+    const st = c.status || 'new';
+    const pill = st === 'hired' ? 'hired' : st === 'rejected' ? 'rejected' : 'new';
+    return `<div style="border-top:1px solid rgba(255,255,255,.07);padding:11px 0">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+        <div style="flex:1">
+          <b>${esc(c.name)}</b>
+          <div class="muted">${esc(CAND_ROLE_LABEL[c.jobId] || c.jobId || 'role not set')} · ${esc(a.city || '')}</div>
+          <div class="muted" style="margin-top:3px">${esc(a.reason || 'no reason recorded')}</div>
+        </div>
+        <span class="pill ${st === 'new' ? 'grey' : ''}">${esc(pill)} · ${score}</span>
+      </div>
+      <div class="row" style="margin-top:7px">
+        <a href="tel:${esc(String(c.phone || '').replace(/[^+0-9]/g, ''))}" style="text-decoration:none"><button style="padding:8px 11px">Call</button></a>
+        <a href="mailto:${esc(c.email || '')}" style="text-decoration:none"><button style="padding:8px 11px">Mail</button></a>
+        <button class="primary" data-hire="${esc(c.$id)}" style="padding:8px 11px">Hire</button>
+        <button class="ghost" data-reject="${esc(c.$id)}" style="padding:8px 11px">Reject</button>
+      </div>
+      ${a.why ? `<div class="muted" style="margin-top:6px">"${esc(a.why)}"</div>` : ''}
+      ${c.note ? `<div class="muted" style="margin-top:4px">note: ${esc(c.note)}</div>` : ''}
+    </div>`;
+  }).join('');
+
+  box.querySelectorAll('[data-hire]').forEach(b => { b.onclick = () => hireCandidate(b.dataset.hire, b); });
+  box.querySelectorAll('[data-reject]').forEach(b => { b.onclick = () => decideCandidate(b.dataset.reject, 'rejected', b); });
+}
+
+function staffRoleFor(jobId){
+  if (['sales-consultant','app-promoter','vc-fundraising','attendance-executive'].includes(jobId)) return 'caller';
+  if (['listing-expert','social-media'].includes(jobId)) return 'listing';
+  return 'full';
+}
+
+async function hireCandidate(id, btn){
+  const c = candCache.find(x => x.$id === id);
+  if (!c) return;
+  btn.disabled = true; btn.textContent = 'Hiring…';
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/staff', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({name: c.name, email: c.email, staffRole: staffRoleFor(c.jobId), jwt})});
+    const j = await r.json();
+    if (!j.ok){ alert(j.error || 'Could not hire'); btn.disabled = false; btn.textContent = 'Hire'; return; }
+    await decideCandidate(id, 'hired', null, 'hired as ' + staffRoleFor(c.jobId) + ' · ' + (j.email || c.email));
+    alert('Hired ' + c.name + '. Their sign-in is ' + c.email + ' with an email code, and they are in the staff list.');
+    renderOwner();
+  }catch(e){ alert('Could not hire: ' + e.message); btn.disabled = false; btn.textContent = 'Hire'; }
+}
+
+async function decideCandidate(id, status, btn, note){
+  if (btn){ btn.disabled = true; btn.textContent = 'Saving…'; }
+  try{
+    const jwt = (await account.createJWT()).jwt;
+    const r = await fetch('/api/candidate', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({candidateId: id, status, note: note || ('owner marked ' + status), jwt})});
+    const j = await r.json();
+    if (!j.ok) alert(j.error || 'Could not save');
+    renderCandidates();
+  }catch(e){ alert('Could not save: ' + e.message); }
 }
 
 function renderStaff(){

@@ -145,6 +145,20 @@ async function assign(request, env){
 // Owner-only staff admin: create a staff user + profile, or remove one.
 // Server-side because creating a user needs the API key, and because a staff
 // session must never be able to call this.
+function tempPassword(){
+  const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let out = '';
+  const buf = new Uint8Array(10);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < 10; i++) out += abc[buf[i] % abc.length];
+  return out;
+}
+
+function phoneFromEmail(email){
+  const e = String(email || '');
+  return e.endsWith('@staff.puram.app') ? e.split('@')[0] : '';
+}
+
 async function staff(request, env){
   const key = env && env.APPWRITE_API_KEY;
   if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
@@ -169,13 +183,27 @@ async function staff(request, env){
     return json({ok: d.ok || d.status === 404, userId: body.userId, removed: true});
   }
 
+  // Give a staff member a fresh temporary password (owner only) - used before a WhatsApp invite.
+  if (body.resetFor){
+    const pw = tempPassword();
+    const r = await fetch(ENDPOINT + '/users/' + body.resetFor + '/password', {method:'PATCH', headers, body: JSON.stringify({password: pw})});
+    if (!r.ok) return json({ok:false, error:'could not set a new password: ' + r.status}, 502);
+    const pr = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + body.resetFor, {headers});
+    const prow = pr.ok ? await pr.json() : {};
+    return json({ok:true, userId: body.resetFor, tempPassword: pw, phone: phoneFromEmail(prow.email), name: prow.name || ''});
+  }
+
   const name = String(body.name || '').trim();
-  const email = String(body.email || '').trim().toLowerCase();
+  let email = String(body.email || '').trim().toLowerCase();
+  const phone = String(body.phone || '').replace(/[^0-9]/g, '');
   const staffRole = String(body.staffRole || 'caller').trim();
-  if (!name || !email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ok:false, error:'name and a valid email are required'}, 400);
+  // No email? Build a phone-keyed address so the account can exist and sign in with phone + password.
+  if (!email && phone.length >= 10) email = phone.slice(-10) + '@staff.puram.app';
+  if (!name || !email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ok:false, error:'a name plus an email or a 10-digit phone number are required'}, 400);
   if (!['caller', 'listing', 'full'].includes(staffRole)) return json({ok:false, error:'staff type must be caller, listing or full'}, 400);
 
-  const u = await fetch(ENDPOINT + '/users', {method:'POST', headers, body: JSON.stringify({userId: 'unique()', email, name})});
+  const tempPassword_ = tempPassword();
+  const u = await fetch(ENDPOINT + '/users', {method:'POST', headers, body: JSON.stringify({userId: 'unique()', email, password: tempPassword_, name})});
   const ut = await u.text();
   if (!u.ok){
     if (u.status === 409) return json({ok:false, error:'A user with that email already exists.'}, 409);
@@ -195,7 +223,7 @@ async function staff(request, env){
     return json({ok:false, error:'Sign-in account made but the profile failed: ' + row.status + ' ' + rt.slice(0,200)}, 502);
   }
 
-  return json({ok:true, userId: user.$id, email, name, staffRole, referralCode});
+  return json({ok:true, userId: user.$id, email, name, phone, staffRole, referralCode, tempPassword: tempPassword_});
 }
 
 

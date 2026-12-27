@@ -337,7 +337,7 @@ async function applyForJob(request, env){
   const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
 
   const row = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows', {method:'POST', headers, body: JSON.stringify({
-    rowId: 'unique()',
+    rowId: candId('mail:' + email),
     data: {
       name, email, phone, jobId: answers.role, source: 'apply_page',
       answersJson: JSON.stringify(Object.assign({}, answers, {score: sc.score, band: sc.band, reason: sc.reason, parts: sc.parts})),
@@ -360,16 +360,175 @@ async function candidateDecision(request, env){
   const caller = await acct.json();
   const prof = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/profiles/rows/' + caller.$id, {headers});
   if (!prof.ok || (await prof.json()).role !== 'owner') return json({ok:false, error:'only the owner decides on candidates'}, 403);
-  const allowed = ['new', 'shortlisted', 'hired', 'rejected'];
+  const allowed = ['new', 'task_sent', 'task_done', 'call_booked', 'working', 'hired', 'rejected'];
   if (!allowed.includes(b.status)) return json({ok:false, error:'status must be one of ' + allowed.join(', ')}, 400);
-  const r = await fetch(ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows/' + b.candidateId, {method:'PATCH', headers, body: JSON.stringify({data: {status: b.status, note: String(b.note || '').slice(0,300)}})});
+  const base = ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows';
+  const cur = await fetch(base + '/' + b.candidateId, {headers});
+  const row = cur.ok ? await cur.json() : {};
+  const when = new Date().toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+  const who = caller.email || caller.$id;
+  let entry = b.status + '|' + who + '|' + when;
+  if (b.note) entry += '|' + String(b.note).slice(0, 60);
+  const prev = String(row.note || '');
+  const note = (prev ? prev + '; ' : '') + entry;
+  const r = await fetch(base + '/' + b.candidateId, {method:'PATCH', headers, body: JSON.stringify({data: {status: b.status, note: note.slice(-300)}})});
   if (!r.ok) return json({ok:false, error:'save failed ' + r.status + ' ' + (await r.text()).slice(0,160)}, 502);
   return json({ok:true, candidateId: b.candidateId, status: b.status});
+}
+
+
+// The Google Form responses behind the live posters and QR codes.
+// Same scoring as the apply page, deduped so a re-run never duplicates a person.
+const FORM_SHEETS = [
+  {id:'1at9RXa6XPBRNYL3SpIcvKGGZP3_D7LW_KnCqZ1LqNyI', role:'sales-consultant'},
+  {id:'1YfqvUJDJQpK5j68E7LISxBBzClxfu87Vv9EYuOSDyTA', role:'attendance-executive'},
+  {id:'1F8S26HjZM5Jy7UWgACpVMem_jA_Blzd4k30w4knKZwY', role:'attendance-executive'},
+  {id:'1RXvy6rYpPVzbdkM6EU1DfIzM8MJRok4cfkflIZfaunI', role:'cybersecurity'},
+  {id:'1-GMuuYRUDBcCrYMnVIU0B6KBU_WdgAr1v61v3zsj848', role:'ai-tools-expert'},
+  {id:'1ogySW3gRVuTM7XXntOtHSNElPmXWgoVqSKIq_wkPBo0', role:'vc-fundraising'}
+];
+
+function pick(row, names){
+  for (const n of names){
+    for (const k of Object.keys(row)){
+      if (k.toLowerCase().indexOf(n.toLowerCase()) === 0 && row[k]) return String(row[k]).trim();
+    }
+  }
+  return '';
+}
+
+function candId(key){
+  let h1 = 5381, h2 = 52711;
+  for (let i = 0; i < key.length; i++){ const c = key.charCodeAt(i); h1 = ((h1 * 33) ^ c) >>> 0; h2 = ((h2 * 31) + c) >>> 0; }
+  return 'c' + h1.toString(36) + h2.toString(36);
+}
+
+// Service-account auth for the private form response sheets.
+// GOOGLE_SA_JSON holds the downloaded key file, as one line of JSON.
+function b64url(bytes){
+  let s = '';
+  const arr = new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function googleToken(env){
+  const sa = JSON.parse(env.GOOGLE_SA_JSON);
+  const now = Math.floor(Date.now() / 1000);
+  const enc = new TextEncoder();
+  const head = b64url(enc.encode(JSON.stringify({alg:'RS256', typ:'JWT'})));
+  const claim = b64url(enc.encode(JSON.stringify({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now, exp: now + 3600
+  })));
+  const signingInput = head + '.' + claim;
+  const pem = String(sa.private_key).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  const raw = atob(pem);
+  const der = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) der[i] = raw.charCodeAt(i);
+  const key = await crypto.subtle.importKey('pkcs8', der, {name:'RSASSA-PKCS1-v1_5', hash:'SHA-256'}, false, ['sign']);
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(signingInput));
+  const jwt = signingInput + '.' + b64url(sig);
+  const r = await fetch('https://oauth2.googleapis.com/token', {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded'}, body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + encodeURIComponent(jwt)});
+  if (!r.ok) throw new Error('google token ' + r.status + ' ' + (await r.text()).slice(0, 160));
+  return (await r.json()).access_token;
+}
+
+// First tab of a sheet as [{header: value}] rows.
+async function sheetRows(sheetId, token){
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + sheetId + '/values/A1:Z2000?majorDimension=ROWS';
+  const r = await fetch(url, {headers: {Authorization: 'Bearer ' + token}, cache: 'no-store'});
+  if (!r.ok) throw new Error('sheet ' + sheetId + ' ' + r.status + ' ' + (await r.text()).slice(0, 160));
+  const values = (await r.json()).values || [];
+  if (!values.length) return [];
+  const head = values[0].map(h => String(h || '').trim());
+  return values.slice(1).map(cells => {
+    const row = {};
+    head.forEach((h, i) => { if (h) row[h] = cells[i] === undefined ? '' : String(cells[i]); });
+    return row;
+  });
+}
+
+async function formSync(env){
+  const key = env && env.APPWRITE_API_KEY;
+  if (!key) return json({ok:false, error:'APPWRITE_API_KEY is not set'}, 500);
+  let token = '';
+  if (env.GOOGLE_SA_JSON){
+    try{ token = await googleToken(env); }
+    catch(e){ return json({ok:false, error:'google auth failed: ' + String(e.message || e).slice(0,200)}, 500); }
+  }
+  const headers = {'X-Appwrite-Project': PROJECT, 'X-Appwrite-Key': key, 'content-type': 'application/json'};
+  const base = ENDPOINT + '/tablesdb/' + DB + '/tables/candidates/rows';
+  const ownerPerms = ['read("user:' + OWNER + '")', 'update("user:' + OWNER + '")', 'delete("user:' + OWNER + '")'];
+
+  const out = {sheets: 0, rows: 0, created: 0, updated: 0, skipped: 0, failed: 0, firstError: ''};
+  for (const sheet of FORM_SHEETS){
+    let rows;
+    try{
+      if (token) rows = await sheetRows(sheet.id, token);
+      else {
+        const csvUrl = 'https://docs.google.com/spreadsheets/d/' + sheet.id + '/gviz/tq?tqx=out:csv&cb=' + Date.now();
+        const r = await fetch(csvUrl, {cache:'no-store'});
+        if (!r.ok) throw new Error('sheet ' + sheet.id + ' ' + r.status);
+        rows = parseCsv(await r.text());
+      }
+    }
+    catch(e){ out.failed++; if (!out.firstError) out.firstError = String(e.message || e).slice(0,200); continue; }
+    out.sheets++;
+    for (const row of rows){
+      const name = pick(row, ['Full name', 'Name']);
+      if (!name) continue;
+      out.rows++;
+      const phone = pick(row, ['WhatsApp number', 'Phone number']);
+      const email = pick(row, ['Email', 'Email address']).toLowerCase();
+      const city = pick(row, ['District / location', 'District', 'City and state', 'City']);
+      const education = pick(row, ['Highest education']);
+      const experience = pick(row, ['Years of experience', 'Sales experience', 'Cybersecurity experience', 'Experience using AI tools', 'Experience']);
+      const why = pick(row, ['Why should we pick you', 'Why do you want to do sales', 'Describe one real task', 'Describe one security task', 'If yes, briefly describe']);
+      const portfolio = pick(row, ['Link to your work', 'Portfolio']);
+      const tools = pick(row, ['Tools you know', 'AI tools you use', 'Languages you can speak', 'Areas you have worked in']);
+      const commitment = pick(row, ['Are you OK with', 'Do you have a laptop', 'Do you have your own laptop']);
+
+      const dedupe = email ? 'mail:' + email : 'wa:' + String(phone).replace(/[^0-9]/g, '');
+      if (dedupe === 'wa:'){ out.skipped++; continue; }
+
+      const answers = {role: sheet.role, city, portfolio, college: education, experience, commitment, video: '', why,
+        tools, sourceSheet: sheet.id, formTimestamp: pick(row, ['Timestamp'])};
+      const sc = scoreApplication(answers);
+      const data = {
+        name, email: email || '', phone: phone || '', jobId: sheet.role, source: 'google_form',
+        answersJson: JSON.stringify(Object.assign({}, answers, {score: sc.score, band: sc.band, reason: sc.reason, parts: sc.parts})),
+        spamScore: 0, status: 'new', note: '', createdAt: Date.now()
+      };
+      const id = candId(dedupe);
+      const u = await fetch(base + '/' + id, {method:'PATCH', headers, body: JSON.stringify({data: {
+        name, email: data.email, phone: data.phone, jobId: data.jobId, source: data.source, answersJson: data.answersJson
+      }})});
+      if (u.ok){ out.updated++; continue; }
+      if (u.status === 404){
+        const c = await fetch(base, {method:'POST', headers, body: JSON.stringify({rowId: id, data, permissions: ownerPerms})});
+        if (c.ok){ out.created++; continue; }
+        out.failed++; if (!out.firstError) out.firstError = 'create ' + c.status + ' ' + (await c.text()).slice(0,160);
+        continue;
+      }
+      out.failed++; if (!out.firstError) out.firstError = 'patch ' + u.status + ' ' + (await u.text()).slice(0,160);
+    }
+  }
+  return json(Object.assign({ok: out.failed === 0, auth: token ? 'service_account' : 'public_csv'}, out, {at: new Date().toISOString()}));
 }
 
 export default {
   async fetch(request, env){
     const url = new URL(request.url);
+    if (url.pathname === '/api/form-sync'){
+      const guard = env && env.SYNC_TOKEN;
+      const given = request.headers.get('x-sync-token') || url.searchParams.get('token') || '';
+      if (!guard || given !== guard) return json({ok:false, error:'not allowed'}, 401);
+      try{ return await formSync(env); }
+      catch(e){ return json({ok:false, error:String(e).slice(0,300)}, 500); }
+    }
     if (url.pathname === '/api/apply'){
       if (request.method !== 'POST') return json({ok:false, error:'use POST'}, 405);
       try{ return await applyForJob(request, env); }

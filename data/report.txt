@@ -1,12 +1,12 @@
-US distressed property leads - 30 Dec 2026
+US distressed property leads - 31 Dec 2026
 
 Aake 400 property kandu. HOT 26, WARM 354.
 
 Baton Rouge adjudicated: work aayi (300 rows)
 New Orleans sheriff sale: work aayi (300 rows)
-Norfolk delinquent tax: work aayi (1256 rows)
+Norfolk delinquent tax: work aayi (1249 rows)
 Chicago violations: work aayi (300 rows)
-OSM business phones: work aayi (211 rows)
+OSM business phones: work aayi (214 rows)
 Facebook Marketplace (Apify): SKIPPED: no APIFY_TOKEN secret (0 rows)
 
 Ithil ninnu first 3 HOT:
@@ -14,7 +14,7 @@ Ithil ninnu first 3 HOT:
 - 2310 SCENIC HWY, Baton Rouge LA - adjudicated
 - 854 N DONMOOR AVE, Baton Rouge LA - adjudicated
 
-Business contacts (OSM): 211 phone numbers, 126 without a website - data/business_leads.csv
+Business contacts (OSM): 214 phone numbers, 128 without a website - data/business_leads.csv
 Sheet: data/leads.csv (athu thanne Google Sheet-il varum).
 Contact: owner name okke public record-il ninnu kittum; phone/email free aayi kittilla (athinu paid skip-trace venam). Owner mailing address ulla rows-il direct mail cheyyan pattum.
 Probate records free aayi machine-readable alla - athu kond tax sale, sheriff sale, adjudicated property, building violation aanu upayogichathu.
